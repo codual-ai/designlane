@@ -6,13 +6,15 @@
  * code edit uses, so a confirmed value is one an edit can change.
  */
 
+import path from "node:path";
+import ts from "typescript";
 import { assetReadings, callChannelReadings } from "../edit/color-channels.js";
 import { hexReadings } from "../edit/color-hex.js";
-import type { Color } from "../edit/color-value.js";
+import { type Color, showColor } from "../edit/color-value.js";
 import { callArguments, type Language, languageOf } from "../edit/notation.js";
 import { weightReadings } from "../edit/type-values.js";
 import { colorOf } from "../frameworks/css-color.js";
-import { type OpacityCall, opacityCallsAt } from "../frameworks/swiftui-colors.js";
+import { type OpacityCall, opacityCallsAt, withOpacityRounded } from "../frameworks/swiftui-colors.js";
 import type { ValueKind } from "./types.js";
 
 /** A value found, and where its text is written in the file: what an edit would replace. */
@@ -34,6 +36,8 @@ export interface Definition extends Span {
   name: string;
   /** Set for one appearance's color of a light and a dark given together, so the other isn't taken to be it too. */
   ofPair?: boolean;
+  /** Set where the call it's an argument of says its number is hex: `byRGBHex(light: 0x2267F5)`. */
+  hex?: boolean;
 }
 
 /** How many lines a value is read over. */
@@ -60,11 +64,18 @@ export function withoutComments(text: string, language: Language): string {
   };
   for (let i = 0; i < text.length; i++) {
     if (language === "xml") {
-      if (!text.startsWith("<!--", i)) continue;
-      const end = text.indexOf("-->", i + 4);
-      const to = end === -1 ? text.length : end + 3;
-      blank(i, to);
-      i = to - 1;
+      if (text.startsWith("<!--", i)) {
+        const end = text.indexOf("-->", i + 4);
+        const to = end === -1 ? text.length : end + 3;
+        blank(i, to);
+        i = to - 1;
+      } else if (text.startsWith("<![CDATA[", i)) {
+        // A CDATA section is text, not tags: blanked but its `<`, so the element holding it isn't read as plain text.
+        const end = text.indexOf("]]>", i + 9);
+        const to = end === -1 ? text.length : end + 3;
+        blank(i + 1, to);
+        i = to - 1;
+      }
       continue;
     }
     const c = text[i];
@@ -99,22 +110,26 @@ export function withoutComments(text: string, language: Language): string {
   return out.join("");
 }
 
-/** Each line's start in the text last asked about: a map's entries are mostly of a few files, each read in turn. */
-let starts: { text: string; at: number[] } | undefined;
-
 /** Where line `line` (1-based) of `text` starts and ends, or undefined for a line it doesn't have. */
 export function lineAt(text: string, line: number): Span | undefined {
   if (!Number.isInteger(line) || line < 1) return undefined;
-  if (starts?.text !== text) {
-    const at = [0];
-    for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) at.push(i + 1);
-    starts = { text, at };
-  }
-  const start = starts.at[line - 1];
+  const starts = lineStartsOf(text);
+  const start = starts[line - 1];
   if (start === undefined) return undefined;
-  const next = starts.at[line];
+  const next = starts[line];
   return { start, end: next === undefined ? text.length : next - 1 };
 }
+
+/** Each line's start in `text`, found once per file until `forgetScopes`. */
+export function lineStartsOf(text: string): number[] {
+  const known = lineStarts.get(text);
+  if (known) return known;
+  const at = [0];
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) at.push(i + 1);
+  lineStarts.set(text, at);
+  return at;
+}
+const lineStarts = new Map<string, number[]>();
 
 /** `text` with each string's contents as spaces, its quotes kept: where a definition can be, never inside one. */
 function withoutStrings(text: string): string {
@@ -136,10 +151,95 @@ function withoutStrings(text: string): string {
 const ASSIGNED = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*(?::\s*[\w.<>?[\] ]{1,60}?\s*)?=(?![=>])/g;
 /** A computed property: `var tint: Color {`. */
 const COMPUTED = /\b(?:var|val)\s+([A-Za-z_$][\w$]*)\s*:\s*[\w.<>?]+\s*\{/g;
-/** A key given a value: `surface:` and `"surface":` in JavaScript and JSON, `color:` in CSS. */
-const KEYED = /(?<![\w$.-])(?:(["'])([^"'\n]+)\1|([A-Za-z_$-][\w$-]*))\s*:(?!:)/g;
+/** A call giving a color for each appearance by its arguments' labels, whatever it's called: `Color(light:dark:)`,
+ * `DynamicColor(lightColor: .white, darkColor: .black)`, `DynamicColor(lightHex: 0xE4E4E4, darkHex: 0x050505)`,
+ * `UIColor.byRGBHex(light: 0x2267F5, lightHighContrast: …, dark: …)`. One light and one dark, and none for
+ * opacity, which neither color holds. */
+function appearancePair(
+  language: Language,
+  code: string,
+  span: Span,
+  appearance?: "light" | "dark",
+): ColorValue | undefined {
+  const value = code.slice(span.start, span.end);
+  const args = callArguments(value);
+  if (!args || args.some((a) => a.label && OPACITY_LABEL.test(a.label))) return undefined;
+  const one = (label: RegExp) => {
+    const found = args.filter((a) => a.label && label.test(a.label));
+    return found.length === 1 ? found[0] : undefined;
+  };
+  const light = one(PAIR_LABEL.light);
+  const dark = one(PAIR_LABEL.dark);
+  const callee = CALLEE_NAME.exec(value)?.[0] ?? "";
+  // A call of a color, not anything given a light and a dark (`Point(light: …, dark: …)`).
+  if (!light || !dark || !COLOR_CALLEE.test(callee)) return undefined;
+  const colorsOf = (arg: { label?: string; value: string; start: number }) => {
+    const at = { start: span.start + arg.start, end: span.start + arg.start + arg.value.length };
+    // A bare number is a color where the call or its label says hex: `lightHex: 0xE4E4E4`, `byRGBHex(light: …)`.
+    const isHex = HEX_NUMBER.test(arg.value) && /hex/i.test(`${callee} ${arg.label ?? ""}`);
+    return isHex ? hexNumberColors(language, code, at) : colorsWritten(language, code, at);
+  };
+  const colors = { light: colorsOf(light), dark: colorsOf(dark) };
+  // A side given as another color's name is that one's: `UIColor(light: .gray70, dark: .gray60)`.
+  const side = appearance === "dark" ? dark : appearance === "light" ? light : undefined;
+  if (appearance && side && colors[appearance].length === 0 && NAME.test(side.value)) {
+    const start = span.start + side.start;
+    return { name: side.value.replace(/^\./, ""), start, end: start + side.value.length, ofPair: true };
+  }
+  return colors.light.length > 0 || colors.dark.length > 0 ? colors : undefined;
+}
+
+/** Labels giving a color for one appearance: `light:`, `lightColor:`, `lightHex:`, `darkMode:`. */
+const PAIR_LABEL = { light: /^(?:light|any)(?:Mode|Color|Hex)?$/, dark: /^dark(?:Mode|Color|Hex)?$/ };
+/** A call that makes a color: one named for it (`DynamicColor`, `UIColor.byRGBHex`), or `.init` where a color is
+ * expected. */
+const COLOR_CALLEE = /color|^\.init$/i;
+/** A call's name, up to its parenthesis: `DynamicColor`, `UIColor.byRGBHex`. */
+const CALLEE_NAME = /^\.?[A-Za-z_][\w.]*(?=\()/;
+
+/** A hex number's readings as a color, where the code says it's one. */
+function hexNumberColors(language: Language, code: string, span: Span): Found<Color>[] {
+  const text = code.slice(span.start, span.end);
+  return hexReadings({ text, kind: "literal", language, fileText: text }).map((r) => ({
+    value: r.value,
+    ...span,
+    kind: "literal" as const,
+  }));
+}
+
+/** A Swift `switch` case and the value it gives: `case .title1: return 28`, `case .titleLarge: 31.0`. */
+const SWITCH_CASE = /^\s*case\s+(\.[A-Za-z_]\w*(?:\s*,\s*\.[A-Za-z_]\w*)*)\s*:\s*(return\s+)?(?=\S)/;
+
+/** A Kotlin property whose value its getter gives, on lines of their own below: `val Blossom20`, then
+ * `@Composable`, then `get() = colorResource(R.color.blossom20)`. */
+const GETTER_PROPERTY =
+  /^\s*(?:(?:public|internal|private|override)\s+)*val\s+([A-Za-z_]\w*)\s*(?::\s*[\w.<>?]+\s*)?$/;
+/** How many lines below the property its getter may start, past its annotations. */
+const MAX_GETTER_LINES = 4;
+
+/** The value a getter below `from` gives, `get() = …`, past annotation lines only. */
+function getterValue(code: string, from: number): Span | undefined {
+  let at = from;
+  for (let i = 0; i < MAX_GETTER_LINES && at < code.length; i++) {
+    const end = code.indexOf("\n", at + 1);
+    const line = code.slice(at + 1, end === -1 ? code.length : end);
+    const get = /^\s*get\(\)\s*=\s*/.exec(line);
+    if (get) return valueAfter(code, at + 1 + get[0].length);
+    if (!/^\s*@[A-Za-z_][\w.]*(?:\([^)]*\))?\s*$/.test(line)) return undefined;
+    at = end === -1 ? code.length : end;
+  }
+  return undefined;
+}
+
+/** A key given a value: `surface:` and `"surface":` in JavaScript and JSON, `color:` in CSS, `0.5:` in a scale. */
+const KEYED = /(?<![\w$.-])(?:(["'])([^"'\n]+)\1|([A-Za-z_$-][\w$-]*|\d+(?:\.\d+)?(?![\w.])))\s*:(?!:)/g;
+/** An Android style's opening tag: `<style name="H1" parent="…">`. */
+const STYLE_OPEN = /<style\b[^>]*\bname\s*=\s*(["'])(?<name>.+?)\1[^>]*>/g;
 /** An Android resource: `<color name="accent">#FF3366CC</color>`, `<dimen name="md">16dp</dimen>`. */
-const RESOURCE = /<(?:color|dimen|integer|item)\b[^>]*\bname="([^"]+)"[^>]*>([^<]*)</g;
+const RESOURCE =
+  /<(?:color|dimen|integer|item)\b[^>]*\bname\s*=\s*(["'])(?<name>.+?)\1[^>]*>(?<value>[^<]*)</y;
+/** Where a resource's tag opens. */
+const RESOURCE_OPENING = /<(?:color|dimen|integer|item)\b/g;
 
 /** The definitions written on line `line` of `code`, whose comments are blanked, each with its value. */
 export function definitionsAt(code: string, line: number, language: Language): Definition[] {
@@ -150,10 +250,21 @@ export function definitionsAt(code: string, line: number, language: Language): D
   const text = language === "xml" ? written : withoutStrings(written);
   const out: Definition[] = [];
   if (language === "xml") {
-    for (const m of text.matchAll(RESOURCE)) {
-      const written = m[2] ?? "";
-      const end = span.start + (m.index ?? 0) + m[0].length - 1;
-      out.push({ name: m[1] ?? "", ...trimmed(code, end - written.length, end) });
+    // A style, its items to its end: `<style name="H1">`, then `<item name="android:textSize">24sp</item>`.
+    for (const m of text.matchAll(STYLE_OPEN)) {
+      const open = span.start + (m.index ?? 0) + m[0].length;
+      // A self-closing style (`<style name="Empty" parent="Base"/>`) has no items of its own.
+      const close = m[0].endsWith("/>") ? open : code.indexOf("</style>", open);
+      if (close !== -1) out.push({ name: m.groups?.name ?? "", ...trimmed(code, open, close) });
+    }
+    // A resource opening on the line, its value there or on the lines below: `<dimen name="md">\n  16dp\n</dimen>`.
+    for (const opening of text.matchAll(RESOURCE_OPENING)) {
+      RESOURCE.lastIndex = span.start + (opening.index ?? 0);
+      const m = RESOURCE.exec(code);
+      if (!m) continue;
+      const written = m.groups?.value ?? "";
+      const end = m.index + m[0].length - 1;
+      out.push({ name: m.groups?.name ?? "", ...trimmed(code, end - written.length, end) });
     }
     return out;
   }
@@ -163,6 +274,30 @@ export function definitionsAt(code: string, line: number, language: Language): D
   if (language === "swift" || language === "kotlin")
     for (const m of text.matchAll(COMPUTED))
       add(m[1] ?? "", blockValue(code, span.start + (m.index ?? 0) + m[0].length - 1));
+  // A Swift `switch` case giving a value: `case .title1: return 28`, `case .a, .b: 12.0`.
+  if (language === "swift") {
+    const switched = SWITCH_CASE.exec(text);
+    const after = switched && valueAfter(code, span.start + switched[0].length);
+    // Only a case that's its value whole: not one that runs statements first (`let size = 28; return …`).
+    const rest = after ? code.slice(after.end, span.end).replace(/^\s*;?\s*/, "") : "";
+    // Without `return`, a case gives its value only in a switch that's a value itself (`return switch self {`, a
+    // getter's whole body); elsewhere it's a statement, whose value is dropped.
+    const written = after ? code.slice(after.start, after.end) : "";
+    const statement =
+      /^(?:let|var|if|guard|switch|for|while)\b/.test(written) ||
+      (!switched?.[2] && !isSwitchValue(code, span.start));
+    // And the case ends there: the next line starts another, or the switch's end.
+    const next = code.slice(span.end + 1).match(/^(?:[ \t]*\n)*[ \t]*(\S.*)?/)?.[1] ?? "";
+    const ends = /^(?:case\b|default\b|@unknown\b|\})/.test(next);
+    const value = after && rest === "" && !statement && ends ? after : undefined;
+    // Each of the case's names gives the value: `case .a, .b: 12`.
+    if (switched && value)
+      for (const name of (switched[1] ?? "").split(",")) out.push({ name: name.trim().slice(1), ...value });
+  }
+  if (language === "kotlin") {
+    const getter = GETTER_PROPERTY.exec(text);
+    if (getter) add(getter[1] ?? "", getterValue(code, span.end));
+  }
   if (language !== "css" && language !== "json")
     for (const m of text.matchAll(ASSIGNED))
       add(m[1] ?? "", valueAfter(code, span.start + (m.index ?? 0) + m[0].length));
@@ -174,9 +309,19 @@ export function definitionsAt(code: string, line: number, language: Language): D
       // after `(` or `[` too), not a ternary's `:` or a type's.
       const before = code.slice(span.start, span.start + (m.index ?? 0)).trimEnd();
       if (before !== "" && !opens.test(before)) continue;
+      // At its line's start, the lines above end an entry or open the object: not a ternary going on (`flag ?`).
+      if (before === "" && (language === "js" || language === "json") && !opensEntry(code, span.start))
+        continue;
       // A quoted key's name is read from the code, its strings being blanked where definitions are looked for.
       const at = m.index ?? 0;
-      const name = m[2] === undefined ? (m[3] ?? "") : written.slice(at + 1, at + 1 + m[2].length);
+      // An unquoted number is the key JavaScript makes of it: `1.0:` is `1`.
+      const unquoted = m[3] ?? "";
+      const name =
+        m[2] === undefined
+          ? /^\d/.test(unquoted) && (language === "js" || language === "json")
+            ? String(Number(unquoted))
+            : unquoted
+          : written.slice(at + 1, at + 1 + m[2].length);
       const value = valueAfter(code, span.start + at + m[0].length);
       // A parameter's default, `cornerRadius: CGFloat = 4`, is its `=` definition's, read already.
       if (value && out.some((d) => d.name === name && d.start >= value.start && d.start <= value.end))
@@ -187,7 +332,7 @@ export function definitionsAt(code: string, line: number, language: Language): D
 }
 
 /** How many lines above the map's line the definition holding it is looked for. */
-const MAX_ABOVE = 3;
+const MAX_ABOVE = 8;
 
 /** The definition the map means at line `line`: one of `names` (the reference's last name, then the one before it:
  * `badge` for `FrameConfig.badge.cornerRadius`) defined there, or holding the line from a few lines above (a
@@ -253,7 +398,10 @@ function appearanceArgument(
   const [only] = given;
   if (given.length !== 1 || !only?.label) return undefined;
   const start = held.start + only.start;
-  return { name: only.label, start, end: start + only.value.length, ofPair: true };
+  // A bare number is a color where the call or its label says hex: `UIColor.byRGBHex(light: 0x2267F5, …)`.
+  const callee = CALLEE_NAME.exec(code.slice(held.start, held.end))?.[0] ?? "";
+  const hex = COLOR_CALLEE.test(callee) && /hex/i.test(`${callee} ${only.label}`);
+  return { name: only.label, start, end: start + only.value.length, ofPair: true, ...(hex && { hex: true }) };
 }
 
 /** Whether one name holds the other, as `scaledTitle` does `title`, or `surfaceDark` the dark `surface`, but not its
@@ -272,9 +420,12 @@ function related(defined: string, name: string, appearance?: "light" | "dark"): 
 export function valueAfter(code: string, at: number): Span | undefined {
   let depth = 0;
   let lines = 0;
+  // A value may start on the line below its `=` (`titleSmall =`, then `TextStyle(`).
+  let started = false;
   let i = at;
   for (; i < code.length; i++) {
     const c = code[i] ?? "";
+    if (c !== "\n" && !/\s/.test(c)) started = true;
     if (c === '"' || c === "'" || c === "`") {
       i = stringEnd(code, i) - 1;
       continue;
@@ -286,7 +437,7 @@ export function valueAfter(code: string, at: number): Span | undefined {
     } else if (depth === 0 && (c === "," || c === ";")) break;
     else if (c === "\n") {
       if (++lines > MAX_VALUE_LINES) return undefined;
-      if (depth === 0 && !GOES_ON.test(code.slice(i + 1, i + 200))) break;
+      if (depth === 0 && started && !GOES_ON.test(code.slice(i + 1, i + 200))) break;
     }
   }
   const value = trimmed(code, at, i);
@@ -323,10 +474,13 @@ function trimmed(code: string, start: number, end: number): Span {
 /** What a color definition's value is: a color written in place (each of its readings, for eight hex digits whose
  * opacity may be first or last), a light and a dark one, or another color's name, in Swift with opacity calls
  * after it (`Palette.grey.withAlphaComponent(0.6)`). */
+/** A color found, with each way it may be written when it's worked out with opacity that isn't a whole byte. */
+export type FoundColor = Found<Color> & { writtenAs?: string[] };
+
 export type ColorValue =
-  | { colors: Found<Color>[] }
+  | { colors: FoundColor[] }
   | { light: Found<Color>[]; dark: Found<Color>[] }
-  | { name: string; start: number; end: number; opacity?: OpacityCall[] };
+  | { name: string; start: number; end: number; opacity?: OpacityCall[]; ofPair?: boolean };
 
 /** The colors SwiftUI and Compose name that are the same everywhere (`.white`, `Color.Black`, `.clear`), not the
  * platform's adapting ones (`.red`, `.secondary`). */
@@ -346,9 +500,31 @@ const HEX_NUMBER = /^0[xX][0-9a-fA-F]+$/;
 const NAME = /^\.?[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
 /** An opacity call after a color: `.withAlphaComponent(0.6)`, `.opacity(0.5)`. */
 const OPACITY_CALL = /\.(?:withAlphaComponent|opacity)\(/;
+/** Compose's copy of a color at an opacity of its own: `Blue50.copy(alpha = .5f)`. */
+const ALPHA_COPY = /^([A-Za-z_][\w.]*)\.copy\(\s*alpha\s*=\s*(\d*\.?\d+)f?\s*\)$/;
 /** A light and a dark color given together: `Color(light: …, dark: …)`. */
 const PAIR = /^(?:\.init|(?:UI|NS)?Color(?:\.init)?)\(\s*(?:light|any)\s*:/;
 
+/** An asset catalog color by the symbol Xcode generates for it: `UIColor(resource: .blue500Light)`,
+ * `Color(ColorResource.brand)`. */
+const XCODE_SYMBOL =
+  /^(?:UI|NS)?Color\(\s*(?:resource\s*:\s*(?:ColorResource)?|ColorResource)\.([A-Za-z_]\w*)\s*\)$/;
+/** An asset catalog color by the symbol SwiftGen generates for it: `Asset.Colors.Base.bone.color`,
+ * `Color(asset: Asset.Colors.bone)`. */
+const SWIFTGEN_SYMBOL =
+  /^(?:Asset\.Colors((?:\.\w+)+)\.(?:color|swiftUIColor)|(?:UI|NS)?Color\(\s*asset\s*:\s*Asset\.Colors((?:\.\w+)+)\s*\))$/;
+/** The asset symbol a color is written as, whole, with the folders SwiftGen names it under: `blue500Light` in
+ * `UIColor(resource: .blue500Light)`, `/Base/bone` in `Asset.Colors.Base.bone.color`. A bare
+ * `Color(.red)` may be the platform's, so a call says it's a resource. */
+function assetSymbol(value: string): string | undefined {
+  const swiftgen = SWIFTGEN_SYMBOL.exec(value);
+  const path = swiftgen?.[1] ?? swiftgen?.[2];
+  // SwiftGen's are the asset's whole path in its catalog: `/Base/bone`.
+  return path ? path.replace(/\./g, "/") : XCODE_SYMBOL.exec(value)?.[1];
+}
+
+/** Compose's call for a color resource, the whole value: `colorResource(R.color.blossom20)`, `colorResource(id = …)`. */
+const COLOR_RESOURCE = /^colorResource\(\s*(?:id\s*=\s*)?R\.color\.(\w+)\s*\)$/;
 /** An Android color resource's name, as another resource gives it: `@color/blue_500`. */
 const ANDROID_COLOR_NAME = /^@color\/(\w+)$/;
 
@@ -363,6 +539,8 @@ export function colorValue(
   if (!language) return undefined;
   if (isAssetCatalog(file)) return { colors: assetColor(code, span, appearance) };
   const value = code.slice(span.start, span.end);
+  const pair = appearancePair(language, code, span, appearance);
+  if (pair) return pair;
   if (PAIR.test(value) && closeOf(value) === value.length - 1) {
     const labelled = (label: RegExp) => {
       const m = label.exec(value);
@@ -373,15 +551,50 @@ export function colorValue(
     if (!light || !dark) return undefined;
     return { light: colorsWritten(language, code, light), dark: colorsWritten(language, code, dark) };
   }
-  const colors = colorsWritten(language, code, span);
+  const colors =
+    "hex" in span && span.hex && HEX_NUMBER.test(value)
+      ? hexNumberColors(language, code, span)
+      : colorsWritten(language, code, span);
   if (colors.length > 0) return { colors };
   // An Android resource written as another's name: `<color name="primary">@color/blue_500</color>`.
   if (language === "xml" && ANDROID_COLOR_NAME.test(value))
     return { name: value, start: span.start, end: span.end };
+  // Compose's color of a resource: `colorResource(R.color.blossom20)` is that resource's.
+  const resource = language === "kotlin" ? COLOR_RESOURCE.exec(value)?.[1] : undefined;
+  if (resource) return { name: `@color/${resource}`, start: span.start, end: span.end };
+  // An asset catalog's color by the symbol generated for it: `UIColor(resource: .blue500Light)`.
+  const symbol = language === "swift" ? assetSymbol(value) : undefined;
+  if (symbol) return { name: `asset:${symbol}`, start: span.start, end: span.end };
   if (NAME.test(value) && !NAMED_COLOR.test(value))
     return { name: value.replace(/^\./, ""), start: span.start, end: span.end };
-  if (language === "swift") return nameWithOpacity(value, span);
+  if (language === "swift") return nameWithOpacity(value, span) ?? literalWithOpacity(code, span);
+  if (language === "kotlin") return nameWithAlphaCopy(value, span);
   return undefined;
+}
+
+/** A color written whole with opacity calls after it, and nothing else: `Color(hex: "aeaec0").opacity(0.4)`. It's
+ * that color at the opacity the calls give, rounded either way; its place is the color's, which an edit refuses,
+ * since the value there isn't the whole of it. */
+function literalWithOpacity(code: string, span: Span): ColorValue | undefined {
+  const value = code.slice(span.start, span.end);
+  const first = OPACITY_CALL.exec(value)?.index;
+  if (first === undefined || first === 0) return undefined;
+  const { calls, end } = opacityCallsAt(value, first);
+  if (end !== value.length) return undefined;
+  const color = trimmed(code, span.start, span.start + first);
+  const colors = colorsWritten("swift", code, color).map((found) => {
+    const { value, writtenAs } = withOpacityRounded(showColor(found.value), calls);
+    return { ...found, value: fromHex(value), writtenAs };
+  });
+  return colors.length > 0 ? { colors } : undefined;
+}
+
+/** Compose's color as another's at an opacity of its own, and nothing else: `Blue50.copy(alpha = .5f)`. */
+function nameWithAlphaCopy(value: string, span: Span): ColorValue | undefined {
+  const copy = ALPHA_COPY.exec(value);
+  if (!copy || NAMED_COLOR.test(copy[1] ?? "")) return undefined;
+  const opacity = Number(copy[2]);
+  return { name: copy[1] ?? "", start: span.start, end: span.end, opacity: [{ sets: true, opacity }] };
 }
 
 /** Another color's name with opacity calls after it, and nothing else: `Palette.grey.withAlphaComponent(0.6)`. */
@@ -418,6 +631,8 @@ function colorsWritten(language: Language, code: string, span: Span): Found<Colo
   if (unquoted !== undefined) {
     const inner = { start: span.start + 1, end: span.end - 1 };
     if (HEX.test(unquoted)) return found(hexReadings(reading(unquoted, "literal")), inner, "literal");
+    if (language === "swift" && BARE_HEX.test(unquoted) && isPaletteCase(code, span))
+      return found(hexReadings(reading(`#${unquoted}`, "literal")), inner, "literal");
     const css =
       language === "js" || language === "css" || language === "json" ? cssColor(unquoted) : undefined;
     return css ? found([{ value: css }], inner, /^[a-z]+$/i.test(unquoted) ? "literal" : "expression") : [];
@@ -438,12 +653,269 @@ function colorsWritten(language: Language, code: string, span: Span): Found<Colo
   return found(readings, span, "expression");
 }
 
+/** A hex color's digits without its `#`, as a palette enum's raw values give them: `"4f092a"`. */
+const BARE_HEX = /^(?:[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/;
+/** What a brace opens, written just before it: `enum ColorStudio: String`, `gray:`. */
+const BEFORE_BRACE = 200;
+/** A Swift enum with string raw values, ending where its brace opens: `enum ColorStudio: String`. */
+const STRING_ENUM = /\benum\s+(\w+)\s*:\s*(?:Swift\.)?String\b[^{};"']*$/;
+/** An object's key, ending where its value's brace opens: `gray: `, `'blue-gray': `; not a ternary's `? gray :`. */
+const KEY_BEFORE = /[,{]\s*(["']?)([\w$-]+)\1\s*:\s*$/;
+
+/** Whether `span` is a case's raw value in a string enum named for colors, `"4f092a"` in `case pink90 = "4f092a"`
+ * of `enum ColorStudio: String`, whose raw values are hex digits without a `#`. Out of such an enum, six digits are
+ * as likely an identifier as a color. */
+function isPaletteCase(code: string, span: Span): boolean {
+  if (!isCaseRawValue(code, span)) return false;
+  const brace = braceHolding(code, span.start);
+  if (brace === undefined) return false;
+  const name = STRING_ENUM.exec(code.slice(Math.max(0, brace - BEFORE_BRACE), brace))?.[1];
+  return name !== undefined && wordsOf(name).some((word) => /^(?:colou?rs?|palettes?)$/i.test(word));
+}
+
+/** A name's words, split where its case changes: `Color`, `Studio` in `ColorStudio`; `Protocol`, `Ordering` in
+ * `ProtocolOrdering`. */
+const wordsOf = (name: string) => name.match(/[A-Z]+(?![a-z])|[A-Z]?[a-z]+|\d+/g) ?? [];
+
+/** The key whose object holds `offset`: `gray` for the `50` in `gray: { 50: … }`. */
+export function keyHolding(code: string, offset: number): string | undefined {
+  const brace = braceHolding(code, offset);
+  if (brace === undefined) return undefined;
+  // Not an object something goes on from (`{ 50: … }[50]`): the value isn't the object.
+  const close = closingBrace(code, brace);
+  if (close === undefined || goesOn(code, close + 1)) return undefined;
+  return KEY_BEFORE.exec(code.slice(Math.max(0, brace - BEFORE_BRACE), brace))?.[2];
+}
+
+/** The name the object holding `offset` is given, by a key or an assignment: `spacing` for the `1` in
+ * `spacing = { 1: 4 }` or `spacing: { 1: 4 }`; none for one that's an array's element (`[0, { 1: 4 }]`). */
+export function ownerHolding(code: string, offset: number): string | undefined {
+  const brace = braceHolding(code, offset);
+  if (brace === undefined) return undefined;
+  // Not an object something goes on from (`{ 1: 4 }[1]`): the value isn't the object.
+  const close = closingBrace(code, brace);
+  if (close === undefined || goesOn(code, close + 1)) return undefined;
+  return namedBefore(code, brace);
+}
+
+/** Whether `at` of the JavaScript or TypeScript `file` is outside its values: in a type (`type Theme = { spacing:
+ * [0, 4] }`, an interface, an annotation) or a regex or template literal, as TypeScript itself parses the file. */
+export function outsideValues(file: string, code: string, at: number): boolean {
+  const spans = typeSpansOf(file, code);
+  // The last type starting at or before `at`: types don't overlap, the outermost being kept.
+  let [low, high] = [0, spans.length - 1];
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if ((spans[middle]?.[0] ?? 0) <= at) low = middle + 1;
+    else high = middle - 1;
+  }
+  const span = spans[high];
+  return span !== undefined && at < span[1];
+}
+
+/** Where a file's types and regex and template literals are, outermost only, in the order written: found once while
+ * a map is read. */
+function typeSpansOf(file: string, code: string): [number, number][] {
+  const kind = SCRIPT_KINDS[path.extname(file).toLowerCase()] ?? ts.ScriptKind.TS;
+  const byKind = typeSpanCache.get(code) ?? new Map<ts.ScriptKind, [number, number][]>();
+  typeSpanCache.set(code, byKind);
+  const known = byKind.get(kind);
+  if (known) return known;
+  const source = parsed(file, code, kind);
+  // A file TypeScript can't parse (nested past its stack) is read as holding no values: none confirmed there.
+  if (!source) {
+    byKind.set(kind, [[0, code.length]]);
+    return [[0, code.length]];
+  }
+  const spans: [number, number][] = [];
+  // Without recursion, for an expression of thousands of terms (`1 + 1 + …`) is as deep as it's long.
+  const stack: ts.Node[] = [source];
+  for (let node = stack.pop(); node; node = stack.pop()) {
+    if (node !== source && holdsNoValues(node)) spans.push([node.getStart(source), node.getEnd()]);
+    else {
+      const children: ts.Node[] = [];
+      ts.forEachChild(node, (child) => {
+        children.push(child);
+      });
+      for (let i = children.length - 1; i >= 0; i--) stack.push(children[i] as ts.Node);
+    }
+  }
+  byKind.set(kind, spans);
+  return spans;
+}
+const typeSpanCache = new Map<string, Map<ts.ScriptKind, [number, number][]>>();
+
+/** A file as TypeScript parses it, or none if it can't: syntax nested so deep it runs out of stack. */
+function parsed(file: string, code: string, kind: ts.ScriptKind): ts.SourceFile | undefined {
+  try {
+    return ts.createSourceFile(file, code, ts.ScriptTarget.Latest, false, kind);
+  } catch (error) {
+    if (error instanceof RangeError) return undefined;
+    throw error;
+  }
+}
+
+/** Whether a node holds no values a map can name: a type, a regex or template literal, or JSX's text. */
+const holdsNoValues = (node: ts.Node) =>
+  ts.isTypeNode(node) ||
+  ts.isInterfaceDeclaration(node) ||
+  ts.isTypeAliasDeclaration(node) ||
+  ts.isRegularExpressionLiteral(node) ||
+  ts.isNoSubstitutionTemplateLiteral(node) ||
+  ts.isTemplateExpression(node) ||
+  ts.isJsxText(node) ||
+  // A JSX attribute's string (`title="…"`), text however many lines it runs; not a string in code, which a value is.
+  (ts.isJsxAttribute(node) && node.initializer !== undefined && ts.isStringLiteral(node.initializer));
+/** How TypeScript parses a file, by its extension: a `.ts` file's `<T>(x: T) => x` isn't JSX. */
+const SCRIPT_KINDS: Record<string, ts.ScriptKind> = {
+  ".ts": ts.ScriptKind.TS,
+  ".mts": ts.ScriptKind.TS,
+  ".cts": ts.ScriptKind.TS,
+  ".tsx": ts.ScriptKind.TSX,
+  ".js": ts.ScriptKind.JS,
+  ".mjs": ts.ScriptKind.JS,
+  ".cjs": ts.ScriptKind.JS,
+  ".jsx": ts.ScriptKind.JSX,
+};
+
+/** The name a value starting at `at` is given: by a key (`spacing: {`), or a declaration (`const spacing = [`). */
+export function namedBefore(code: string, at: number): string | undefined {
+  const owner = OWNER_BEFORE.exec(code.slice(Math.max(0, at - BEFORE_BRACE), at));
+  return owner?.[2] ?? owner?.[3];
+}
+
+/** Whether the `switch` holding `offset` is a value: returned, assigned or given (`return switch`, `= switch`,
+ * `(switch`), or the whole of a getter's body, nothing before or after it. */
+function isSwitchValue(code: string, offset: number): boolean {
+  const open = braceHolding(code, offset);
+  if (open === undefined) return false;
+  const head = /\bswitch\b[^{};]*$/.exec(code.slice(Math.max(0, open - BEFORE_BRACE), open));
+  if (!head) return false;
+  const before = code.slice(Math.max(0, open - BEFORE_BRACE), open - head[0].length).trimEnd();
+  if (/(?:\breturn|[=(,])$/.test(before)) return true;
+  // A getter's whole body: the brace before it opens a computed property, a `get`, or a function returning a value,
+  // and the one after the switch closes it.
+  const close = closingBrace(code, open);
+  const opensBody = before.endsWith("{") && GETTER_BODY.test(before.slice(0, -1));
+  return opensBody && close !== undefined && /^\s*\}/.test(code.slice(close + 1));
+}
+
+/** What opens a body whose value its last expression is: `var size: CGFloat`, `get`, `func size() -> CGFloat`. */
+const GETTER_BODY = /(?:\b(?:var|let)\s+\w+\s*:\s*[^={};]+|(?:^|[{;\n])\s*get|\)\s*->\s*[^={};]+)\s*$/;
+
+/** Whether the expression ending at `end` goes on past it: its next character, past spaces and blanked comments,
+ * isn't one that ends it (`,`, `;`, a closing bracket, or the file's end), but a subscript, a member, a call or an
+ * operator (`[1]`, `.slice(1)`, `?.[1]`, `&& { … }`). */
+function goesOn(code: string, end: number): boolean {
+  let at = skipSpaces(code, end);
+  // A type given it (`as const`, `satisfies Theme`) doesn't change the value.
+  TYPE_GIVEN.lastIndex = at.next;
+  const typed = TYPE_GIVEN.exec(code);
+  if (typed) at = skipSpaces(code, at.next + typed[0].length);
+  const next = code[at.next];
+  if (next === undefined || ",;)]}".includes(next)) return false;
+  // Without a `;`, a statement starting on the next line ends it (`export const …`).
+  return !(at.newline && /[A-Za-z_$@]/.test(next));
+}
+
+/** The next character's offset past spaces and blanked comments from `from`, and whether a line ends before it. */
+function skipSpaces(code: string, from: number): { next: number; newline: boolean } {
+  let next = from;
+  let newline = false;
+  for (; next < code.length && /\s/.test(code[next] ?? ""); next++) if (code[next] === "\n") newline = true;
+  return { next, newline };
+}
+
+/** A type given a value, whole: `as const`, `satisfies Theme`, `as Record<string, Scale<1>>` (names and commas in its
+ * brackets, nested once). */
+const TYPE_GIVEN =
+  /(?:as|satisfies)\s+(?:const|[A-Za-z_$][\w$.]*(?:<[\w$.,\s[\]]*(?:<[\w$.,\s[\]]*>[\w$.,\s[\]]*)*>)?(?:\[\])*)(?![\w$])/y;
+
+/** Where the brace opening at `open` closes, from the file's braces. */
+const closingBrace = (code: string, open: number) => scopesOf(code).closes.get(open);
+
+/** Whether what's written before `at`, past spaces and blanked comments on the lines above, lets an entry start
+ * there: the file's start, or a `{`, `,`, `(` or `[` before it. */
+function opensEntry(code: string, at: number): boolean {
+  let i = at - 1;
+  while (i >= 0 && /\s/.test(code[i] ?? "")) i--;
+  return i < 0 || "{,([".includes(code[i] ?? "");
+}
+
+/** A key or a name declared, ending where its value's brace opens: `const spacing = `, `{ spacing: `,
+ * `, 'space-md': `, `const spacing: Record<string, number> = `; not a ternary's `? other :`, nor a name destructured
+ * (`const { spacing = { … } } = supplied`), whose default stands only when what's destructured doesn't give it. */
+const OWNER_BEFORE =
+  /(?:[,{(]\s*(["']?)([\w$-]+)\1\s*:|\b(?:const|let|var)\s+([\w$]+)(?:\s*:[^=;{}]*)?\s*=)\s*$/;
+
+/** Where the innermost brace holding `offset` opens. */
+function braceHolding(code: string, offset: number): number | undefined {
+  const { braces } = scopesOf(code);
+  // The last brace written before `offset` says which is open there: one opening is it, one closing its holder's.
+  let [low, high] = [0, braces.length - 1];
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if ((braces[middle]?.at ?? 0) < offset) low = middle + 1;
+    else high = middle - 1;
+  }
+  const holder = braces[high]?.holder;
+  return holder === undefined || holder < 0 ? undefined : holder;
+}
+
+/** A brace written in the code: where, and where the innermost brace open just after it opens (-1 for none). */
+interface BraceMark {
+  at: number;
+  holder: number;
+}
+
+/** A file's braces, in the order written, strings skipped, kept for the next entry in the file until
+ * `forgetScopes`. */
+function scopesOf(code: string): Scopes {
+  const cached = scopeCache.get(code);
+  if (cached) return cached;
+  const braces: BraceMark[] = [];
+  const closes = new Map<number, number>();
+  const open: number[] = [];
+  for (let i = 0; i < code.length; i++) {
+    const c = code[i];
+    if (c === '"' || c === "'" || c === "`") i = stringEnd(code, i) - 1;
+    else if (c === "{") {
+      open.push(i);
+      braces.push({ at: i, holder: i });
+    } else if (c === "}") {
+      const opened = open.pop();
+      if (opened !== undefined) closes.set(opened, i);
+      braces.push({ at: i, holder: open.at(-1) ?? -1 });
+    }
+  }
+  const scopes = { braces, closes };
+  scopeCache.set(code, scopes);
+  return scopes;
+}
+/** A file's braces in the order written, and where each closes, by where it opens. */
+interface Scopes {
+  braces: BraceMark[];
+  closes: Map<number, number>;
+}
+const scopeCache = new Map<string, Scopes>();
+
+/** Lets go of the files' scopes and line starts, once a map's been read. */
+export function forgetScopes(): void {
+  scopeCache.clear();
+  typeSpanCache.clear();
+  lineStarts.clear();
+}
+
 /** Whether `span` is an enum case's raw value, the whole of what follows its `=`: `0x73140D` in
  * `case red_800 = 0x73140D`. */
 function isCaseRawValue(code: string, span: Span): boolean {
-  const lineStart = code.lastIndexOf("\n", span.start - 1) + 1;
-  return /\bcase\s+[A-Za-z_]\w*\s*=\s*$/.test(code.slice(lineStart, span.start));
+  // Back to its line's start, or the `;` before it on a line of several, but never further than a case is written.
+  const window = code.slice(Math.max(0, span.start - MAX_CASE), span.start);
+  const own = window.slice(Math.max(window.lastIndexOf("\n"), window.lastIndexOf(";")) + 1);
+  return /\bcase\s+[A-Za-z_]\w*\s*=\s*$/.test(own);
 }
+/** The most a case's `case name =` is written in. */
+const MAX_CASE = 200;
 
 /** A CSS color written whole: a function (`rgb(51 102 230)`, `hsl(…)`) or a name (`white`, `rebeccapurple`). */
 function cssColor(text: string): Color | undefined {
@@ -681,12 +1153,103 @@ const FAMILY =
   /(?<![\w$.])(?:fontFamily|family)\s*[:=]\s*|(?:\.custom|\b(?:UI|NS)?Font)\(\s*(?:name\s*:\s*)?(?=["'])/g;
 const WEIGHT = /(?<![\w$.])(?:fontWeight|weight)\s*[:=]\s*|\.(?:weight|fontWeight)\(\s*/g;
 
+/** An Android style's text items: `<item name="android:textSize">24sp</item>`. */
+const STYLE_ITEM =
+  /<item\b[^>]*?\bname\s*=\s*(["'])(?<android>android:)?(?<item>textSize|fontFamily|typeface|textStyle|textFontWeight|fontVariationSettings)\1[^>]*>(?<value>[^<]*)(?<closed><\/item>)?/g;
+/** Android's `textStyle` flags. */
+const XML_TEXT_FLAGS = new Set(["normal", "bold", "italic"]);
+
+/** An Android style's size, family and weight, each from its own item; with a parent, what it doesn't set may be
+ * the parent's. */
+function xmlStyleValue(code: string, span: Span): TextStyleValue {
+  const out: TextStyleValue = {};
+  let fontWeight: Found<number> | undefined;
+  let weightUnread = false;
+  let typeface: Found<string> | undefined;
+  let familyUnread = false;
+  let sizeUnread = false;
+  for (const m of code.slice(span.start, span.end).matchAll(STYLE_ITEM)) {
+    const item = m.groups?.item;
+    // Only `fontFamily` is AppCompat's too; another unprefixed name is an app's own attribute.
+    if (!m.groups?.android && item !== "fontFamily") continue;
+    // An item its text doesn't give whole (`<![CDATA[serif]]>`): the part it sets isn't read, whatever else does.
+    if (!m.groups?.closed) {
+      if (item === "textSize") sizeUnread = true;
+      else if (item === "textStyle" || item === "textFontWeight" || item === "fontVariationSettings")
+        weightUnread = true;
+      else familyUnread = true;
+      continue;
+    }
+    const written = m.groups?.value ?? "";
+    const value = written.trim();
+    const start =
+      span.start + (m.index ?? 0) + m[0].indexOf(">") + 1 + (written.length - written.trimStart().length);
+    const at = { start, end: start + value.length };
+    if (item === "textSize") {
+      const size = numberValue(code, at);
+      if (size) out.size = size;
+      else if (value.startsWith("@dimen/")) out.sizeName = { value, ...at, kind: "identifier" };
+      else out.sized = true;
+    } else if (item === "fontFamily") {
+      // AppCompat's `fontFamily` as well as the platform's `android:fontFamily`: two that differ leave it unread.
+      if (out.family && out.family.value !== value) familyUnread = true;
+      out.family = { value, ...at, kind: "literal" };
+    }
+    // A typeface other than the platform's (`serif`, `monospace`) is the family, unless `fontFamily` gives one.
+    else if (item === "typeface")
+      typeface = /^(?:normal|sans)$/.test(value) ? undefined : { value, ...at, kind: "literal" };
+    else if (item === "textStyle") {
+      // Flags in any order: `italic|bold` is bold; known flags without `bold` are regular.
+      const flags = value.split("|").map((flag) => flag.trim());
+      if (flags.every((flag) => XML_TEXT_FLAGS.has(flag)))
+        out.weight = { value: flags.includes("bold") ? 700 : 400, ...at, kind: "literal" };
+      else out.weighted = true;
+    } else if (item === "fontVariationSettings") {
+      // A variable font's axes (`'wght' 700`, or a resource giving them) may give the weight, which isn't read.
+      weightUnread = true;
+    } else if (item === "textFontWeight") {
+      // A weight by its number (`700`) is the weight, over `textStyle`'s `bold`.
+      const weight = /^\d+$/.test(value) ? Number(value) : undefined;
+      if (weight !== undefined) fontWeight = { value: weight, ...at, kind: "literal" };
+      else weightUnread = true;
+    }
+  }
+  if (fontWeight) out.weight = fontWeight;
+  if (typeface && !out.family) out.family = typeface;
+  if (familyUnread) {
+    delete out.family;
+    out.partial = true;
+  }
+  if (sizeUnread) {
+    delete out.size;
+    delete out.sizeName;
+    out.sized = true;
+  }
+  // A weight given in a way not read (`@integer/title_weight`) is the style's, whatever `textStyle` says.
+  if (weightUnread) {
+    delete out.weight;
+    out.weighted = true;
+  }
+  if (!out.weight && out.family && NAMED_WEIGHT.test(out.family.value)) out.weighted = true;
+  // A parent may give what the style doesn't: one named (`parent="Base"`), or, with none named, the one its name
+  // is in (`Base.Child` in `Base`).
+  const opening = code.slice(code.lastIndexOf("<style", span.start - 1), span.start);
+  const parent = /\bparent\s*=\s*(["'])(.*?)\1/.exec(opening)?.[2];
+  // A text appearance may give what the style doesn't set itself.
+  const appearance = /\bname\s*=\s*["']android:textAppearance["']/.test(code.slice(span.start, span.end));
+  const name = /\bname\s*=\s*(["'])(.+?)\1/.exec(opening)?.[2] ?? "";
+  const inherits = parent === undefined ? name.includes(".") : parent !== "";
+  if (inherits || appearance) out.partial = true;
+  return out;
+}
+
 export function textStyleValue(file: string, code: string, span: Span): TextStyleValue {
   const language = languageOf(file);
-  const out: TextStyleValue = {};
   const whole = numberValue(code, span, undefined, false);
-  // A size alone, its family and weight given elsewhere.
+  // A size alone, its family and weight given elsewhere: `static let title = 28`, `<dimen name="title">22sp</dimen>`.
   if (whole) return { size: whole, partial: true };
+  if (language === "xml") return xmlStyleValue(code, span);
+  const out: TextStyleValue = {};
   const sizes = labelled(code, span, SIZE);
   for (const s of sizes) {
     const size = numberValue(code, s);
@@ -742,6 +1305,35 @@ export function sizeName(code: string, span: Span): Found<string> | undefined {
   return name
     ? { value: name, start: span.start, end: span.start + name.length, kind: "identifier" }
     : undefined;
+}
+
+/** The `index`th element of the array literal at `span` (`[0, 2, 4, 8]`), where it's written. */
+export function arrayElement(code: string, span: Span, index: number): Span | undefined {
+  if (code[span.start] !== "[" || code[span.end - 1] !== "]") return undefined;
+  // Nor one the next line goes on from (`[0, 4]` then `[1]`): the value isn't the array.
+  if (goesOn(code, span.end)) return undefined;
+  const elements: Span[] = [];
+  let depth = 0;
+  let from = span.start + 1;
+  for (let i = span.start + 1; i < span.end - 1; i++) {
+    const c = code[i];
+    // A `/` may open a regex, and a template may nest another, whose commas aren't the array's: which element is
+    // which can't be told.
+    if (c === "/" || c === "`") return undefined;
+    if (c === '"' || c === "'") i = stringEnd(code, i) - 1;
+    else if (c === "(" || c === "[" || c === "{") depth++;
+    // The array's own bracket closing before the value's end (`[0, 4][1]`): the value isn't the array.
+    else if ((c === ")" || c === "]" || c === "}") && --depth < 0) return undefined;
+    else if (c === "," && depth === 0) {
+      elements.push(trimmed(code, from, i));
+      from = i + 1;
+    }
+  }
+  const last = trimmed(code, from, span.end - 1);
+  if (last.end > last.start) elements.push(last);
+  // A spread before it (`[...base, 4]`) moves it by however many the spread gives.
+  const spread = elements.slice(0, index + 1).some((e) => code.startsWith("...", e.start));
+  return spread ? undefined : elements[index];
 }
 
 export type { Language };

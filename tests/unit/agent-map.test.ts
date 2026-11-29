@@ -1534,9 +1534,813 @@ describe("agent map: colors a JSON file names", () => {
     expect(reading.unconfirmed.map((u) => [u.reference, u.why])).toEqual([
       ["colors.accent", "no color is written there"],
       ["colors.link", "no color is written there"],
-      // A key only named like it is another's.
-      ["colors.primary", "no primary is defined there"],
+      // A key only named like it is another's: what holds the line is the whole `colors` object, no color.
+      ["colors.primary", "no color is written there"],
     ]);
+  });
+});
+
+describe("agent map: getters, numeric keys and array elements", () => {
+  it("reads a Kotlin getter below its property, and a color resource through the resource", async () => {
+    const files = {
+      "app/src/main/res/values/colors.xml":
+        '<resources>\n  <color name="blossom20">#FFEADAFD</color>\n</resources>',
+      "app/src/main/java/a/Theme.kt": [
+        "import androidx.compose.runtime.Composable",
+        "val Blossom20",
+        "    @Composable",
+        "    @ReadOnlyComposable",
+        "    get() = colorResource(R.color.blossom20)",
+        "val Ink",
+        "    get() = Color(0xFF112233)",
+        '@Composable fun S() { Text("a", color = Blossom20) }',
+      ].join("\n"),
+    };
+    const { reading, tokens, at } = await read(files, {
+      colors: {
+        Blossom20: { light: { value: "#eadafd", at: "app/src/main/java/a/Theme.kt:2" } },
+        Ink: { light: { value: "#112233", at: "app/src/main/java/a/Theme.kt:6" } },
+      },
+    });
+    expect(reading.unconfirmed).toEqual([]);
+    const ink = tokens?.colors.find((c) => c.reference === "Ink")?.locations?.light;
+    // The line its value is on, for an edit to find it there.
+    expect([ink?.line, at(ink)]).toEqual([7, "Color(0xFF112233)"]);
+    const blossom = tokens?.colors.find((c) => c.reference === "Blossom20")?.locations?.light;
+    expect([blossom?.file, blossom?.via?.[0]?.line]).toEqual(["app/src/main/res/values/colors.xml", 5]);
+  });
+
+  it("reads a scale's numeric key and an array's element, but no element a spread may move", async () => {
+    expect(
+      await leftOut(
+        "js",
+        [
+          "export const spacing = {",
+          "  0.5: 2,",
+          "  1: 4,",
+          "};",
+          "export const space = [0, 2, 4, 8];",
+          "export const moved = [...base, 2, 4];",
+        ],
+        {
+          spacing: {
+            "spacing[0.5]": { value: 2, at: "@2" },
+            "spacing[1]": { value: 4, at: "@3" },
+            "space[2]": { value: 4, at: "@5" },
+            "space[3]": { value: 4, at: "@5" },
+            "moved[1]": { value: 2, at: "@6" },
+          },
+        },
+      ),
+    ).toEqual(["moved[1]", "space[3]"]);
+  });
+});
+
+describe("agent map: a Swift switch case that runs statements first", () => {
+  it("isn't read as its first statement's value", async () => {
+    const lines = [
+      "enum Type {",
+      "  case title",
+      "  var font: Font {",
+      "    switch self {",
+      "    case .title: let size = 28; return .system(size: size * 2)",
+      "    }",
+      "  }",
+      "}",
+    ];
+    const { reading } = await read(APPS.swift.files(lines), {
+      textStyles: { "Type.title": { family: "system", size: 28, at: "App/Theme.swift:6" } },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["Type.title"]);
+    const multiline = await read(
+      APPS.swift.files([
+        "enum Type {",
+        "  case title",
+        "  var font: Font {",
+        "    switch self {",
+        "    case .title: configure(size: 28)",
+        "      return .system(size: 56)",
+        "    }",
+        "  }",
+        "}",
+      ]),
+      { textStyles: { "Type.title": { family: "system", size: 28, at: "App/Theme.swift:6" } } },
+    );
+    expect(multiline.reading.unconfirmed.map((u) => u.reference)).toEqual(["Type.title"]);
+    const sideEffect = await read(
+      APPS.swift.files([
+        "enum Type {",
+        "  case title",
+        "  var font: Font {",
+        "    switch self {",
+        "    case .title: configure(size: 28)",
+        "    }",
+        "    return .system(size: 56)",
+        "  }",
+        "}",
+      ]),
+      { textStyles: { "Type.title": { family: "system", size: 28, at: "App/Theme.swift:6" } } },
+    );
+    expect(sideEffect.reading.unconfirmed.map((u) => u.reference)).toEqual(["Type.title"]);
+    const qualified = await read(
+      APPS.swift.files([
+        "enum Type {",
+        "  case title",
+        "  var font: Font {",
+        "    switch self {",
+        "    case .title: self.configure(size: 28)",
+        "    }",
+        "    return .system(size: 56)",
+        "  }",
+        "}",
+      ]),
+      { textStyles: { "Type.title": { family: "system", size: 28, at: "App/Theme.swift:6" } } },
+    );
+    expect(qualified.reading.unconfirmed.map((u) => u.reference)).toEqual(["Type.title"]);
+    for (const call of ["Self.configure(size: 28)", "Type.configure(size: 28)"]) {
+      const { reading: statics } = await read(
+        APPS.swift.files([
+          "enum Type {",
+          "  case title",
+          "  var font: Font {",
+          "    switch self {",
+          `    case .title: ${call}`,
+          "    }",
+          "    return .system(size: 56)",
+          "  }",
+          "}",
+        ]),
+        { textStyles: { "Type.title": { family: "system", size: 28, at: "App/Theme.swift:6" } } },
+      );
+      expect(statics.unconfirmed.map((u) => u.reference)).toEqual(["Type.title"]);
+    }
+    const body = (switchLine: string, after: string[]) =>
+      APPS.swift.files([
+        "enum Type {",
+        "  case title",
+        "  var size: CGFloat {",
+        switchLine,
+        "    case .title: 28",
+        "    }",
+        ...after,
+        "  }",
+        "}",
+      ]);
+    const size = { spacing: { "Type.title": { value: 28, at: "App/Theme.swift:6" } } };
+    // Dropped: a statement, then the getter returns another value.
+    const dropped = await read(body("    switch self {", ["    return 56"]), size);
+    expect(dropped.reading.unconfirmed.map((u) => u.reference)).toEqual(["Type.title"]);
+    // Dropped too: in a block that isn't the getter's body, or a labelled statement.
+    for (const [switchLine, after] of [
+      ["    if true { switch self {", ["    }", "    return 56"]],
+      ["    discarded: switch self {", ["    return 56"]],
+      ["    if get { switch self {", ["    }", "    return 56"]],
+    ] as const) {
+      const statement = await read(body(switchLine, [...after]), size);
+      expect(statement.reading.unconfirmed.map((u) => u.reference)).toEqual(["Type.title"]);
+    }
+    // A value: the getter's whole body, or returned.
+    for (const switchLine of ["    switch self {", "    return switch self {"]) {
+      const value = await read(body(switchLine, []), size);
+      expect(value.reading.unconfirmed).toEqual([]);
+    }
+  });
+});
+
+describe("agent map: values below their name, Swift switch cases, and Android styles", () => {
+  it("reads a Kotlin value starting on the line below its `=`", async () => {
+    expect(
+      await leftOut("kotlin", ["val Title =", "    TextStyle(fontSize = 20.sp)"], {
+        textStyles: { Title: { size: 20, at: "@1" } },
+      }),
+    ).toEqual([]);
+  });
+
+  it("reads a switch case's value, its family and weight left to wherever else they're given", async () => {
+    const lines = [
+      "enum Style {",
+      "  case title, headline",
+      "  var size: CGFloat {",
+      "    switch self {",
+      "    case .title: return 28",
+      "    case .headline: return 17",
+      "    }",
+      "  }",
+      "  var font: Font {",
+      "    switch self {",
+      "    case .title: return .brandFont(size: 28, weight: .bold)",
+      "    case .headline: return .system(size: 17)",
+      "    }",
+      "  }",
+      "  var color: String {",
+      "    switch self {",
+      '    case .title: return "#3366cc"',
+      "    }",
+      "  }",
+      "}",
+    ];
+    const { reading, tokens } = await read(APPS.swift.files(lines), {
+      colors: { "Style.title": { light: { value: "#3366cc", at: "App/Theme.swift:18" } } },
+      textStyles: {
+        // A size alone, and the app's own font helper: what they don't write may be given elsewhere.
+        "Size.title": { family: "Brand", size: 28, weight: "semibold", at: "App/Theme.swift:6" },
+        "Font.title": { family: "Brand", size: 28, weight: "bold", at: "App/Theme.swift:12" },
+        // The platform's call writes no weight, so it's regular.
+        "Font.headline": { size: 17, weight: "bold", at: "App/Theme.swift:13" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => [u.reference, u.why])).toEqual([
+      ["Font.headline", "the weight bold isn't written there"],
+    ]);
+    expect(tokens?.typeStyles.find((s) => s.reference === "Font.title")).toMatchObject({
+      size: 28,
+      weight: "bold",
+      inherits: ["family"],
+    });
+  });
+
+  it("reads an Android style's items, a size through its dimension, and leaves a parent's to the parent", async () => {
+    const files = {
+      "app/src/main/res/values/dimens.xml":
+        '<resources>\n  <dimen name="text_large">22sp</dimen>\n</resources>',
+      "app/src/main/res/values-sw600dp/dimens.xml":
+        '<resources>\n  <dimen name="text_large">26sp</dimen>\n</resources>',
+      "app/src/main/res/values/styles.xml": [
+        "<resources>",
+        '  <style name="H1">',
+        '    <item name="android:fontFamily">sans-serif</item>',
+        '    <item name="android:textStyle">bold</item>',
+        '    <item name="android:textSize">24sp</item>',
+        "  </style>",
+        '  <style name="Text.Large" parent="Base">',
+        '    <item name="android:textSize">@dimen/text_large</item>',
+        "  </style>",
+        "</resources>",
+      ].join("\n"),
+      "app/src/main/java/a/S.kt":
+        'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
+    };
+    const { reading, tokens, at } = await read(files, {
+      textStyles: {
+        "@style/H1": {
+          family: "sans-serif",
+          size: 24,
+          weight: "bold",
+          at: "app/src/main/res/values/styles.xml:2",
+        },
+        "R.style.Text_Large": { size: 22, weight: "medium", at: "app/src/main/res/values/styles.xml:7" },
+      },
+    });
+    expect(reading.unconfirmed).toEqual([]);
+    const h1 = tokens?.typeStyles.find((s) => s.reference === "@style/H1")?.locations;
+    // Its `textStyle` flags are read, but have no place: an edit doesn't write them.
+    expect([at(h1?.fontSize), at(h1?.fontFamily), h1?.fontWeight]).toEqual(["24sp", "sans-serif", undefined]);
+    expect(tokens?.typeStyles.find((s) => s.reference === "@style/H1")?.weight).toBe("bold");
+    const large = tokens?.typeStyles.find((s) => s.reference === "R.style.Text_Large");
+    // The default resources' dimension, not a qualified folder's; the weight may be the parent's.
+    expect(large?.locations?.fontSize?.file).toBe("app/src/main/res/values/dimens.xml");
+    expect(large?.inherits).toContain("weight");
+  });
+
+  it("reads no items for a self-closing style, a dotted name's parent, and R.style names as generated", async () => {
+    const files = {
+      "app/src/main/res/values/styles.xml": [
+        "<resources>",
+        '  <style name="Empty" parent="Base"/>',
+        '  <style name="Other"><item name="android:textSize">99sp</item></style>',
+        '  <style name="Base"><item name="android:textStyle">bold</item></style>',
+        '  <style name="Base.Child"><item name="android:textSize">20sp</item></style>',
+        '  <style name="Widget_Title"><item name="android:textSize">18sp</item></style>',
+        '  <style name="Title.Bold" parent="Widget_Title"><item name="android:textStyle">bold</item></style>',
+        '  <style name="TitleLarge"><item name="android:textSize">18sp</item></style>',
+        '  <style name="Italic.Bold" parent="Widget_Title"><item name="android:textStyle">italic|bold</item></style>',
+        "</resources>",
+      ].join("\n"),
+      "app/src/main/java/a/S.kt":
+        'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
+    };
+    const { reading, tokens } = await read(files, {
+      textStyles: {
+        "@style/Empty": { size: 99, at: "app/src/main/res/values/styles.xml:2" },
+        "@style/Base.Child": { size: 20, weight: "regular", at: "app/src/main/res/values/styles.xml:5" },
+        "R.style.Widget_Title": { size: 18, at: "app/src/main/res/values/styles.xml:6" },
+        // Only its weight is read, its size its parent's, and the weight has no place: still borne out.
+        "@style/Title.Bold": { size: 18, weight: "bold", at: "app/src/main/res/values/styles.xml:7" },
+        // Only a style of its exact name, and its flags in any order.
+        "R.style.Title": { size: 18, at: "app/src/main/res/values/styles.xml:8" },
+        "@style/Italic.Bold": { size: 18, weight: "bold", at: "app/src/main/res/values/styles.xml:9" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => [u.reference, u.why])).toEqual([
+      ["@style/Empty", "no size is written there"],
+      ["R.style.Title", "no Title is defined there"],
+    ]);
+    // `Base.Child` may take its weight from `Base`, so it isn't taken to be regular.
+    expect(tokens?.typeStyles.find((s) => s.reference === "@style/Base.Child")?.inherits).toContain("weight");
+  });
+});
+
+describe("agent map: a Swift case of several names", () => {
+  it("gives each name the case's value", async () => {
+    expect(
+      await leftOut(
+        "swift",
+        [
+          "enum Size {",
+          "  case body, caption",
+          "  var points: CGFloat {",
+          "    switch self {",
+          "    case .body, .caption: return 14",
+          "    }",
+          "  }",
+          "}",
+        ],
+        { textStyles: { "Size.body": { size: 14, at: "@5" }, "Size.caption": { size: 14, at: "@5" } } },
+      ),
+    ).toEqual([]);
+  });
+});
+
+describe("agent map: a color at an opacity of its own", () => {
+  it("reads a Swift literal with opacity after it, rounded either way, and refuses another opacity", async () => {
+    expect(
+      await leftOut(
+        "swift",
+        [
+          'let shadow = Color(hex: "aeaec0").opacity(0.4)',
+          "let tint = UIColor(red: 1, green: 0, blue: 0, alpha: 1).withAlphaComponent(0.5)",
+          'let wrong = Color(hex: "aeaec0").opacity(0.4)',
+        ],
+        {
+          colors: {
+            shadow: color("#aeaec066", 1),
+            tint: color("#ff000080", 2),
+            wrong: color("#aeaec0", 3),
+          },
+        },
+      ),
+    ).toEqual(["wrong"]);
+  });
+
+  it("reads Compose's copy of a color at its own opacity", async () => {
+    expect(
+      await leftOut(
+        "kotlin",
+        [
+          "val Blue50 = Color(0xFF3366CC)",
+          "val Scrim = Blue50.copy(alpha = .5f)",
+          "val Other = Blue50.copy(alpha = 0.2f)",
+        ],
+        {
+          colors: { Blue50: color("#3366cc", 1), Scrim: color("#3366cc80", 2), Other: color("#3366cc80", 3) },
+        },
+      ),
+    ).toEqual(["Other"]);
+  });
+});
+
+describe("agent map: a literal with opacity, and a name built on it", () => {
+  it("reads the name through either rounding of the literal's opacity", async () => {
+    expect(
+      await leftOut("swift", ['let shadow = Color(hex: "3366cc").opacity(0.5)', "let alias = shadow"], {
+        colors: { shadow: color("#3366cc7f", 1), alias: color("#3366cc80", 2) },
+      }),
+    ).toEqual([]);
+  });
+});
+
+describe("agent map: an app's own call giving a color per appearance", () => {
+  it("reads its light and dark arguments by their labels, a hex number where the call says hex", async () => {
+    const lines = [
+      "enum Palette {",
+      "  static let backdrop = DynamicColor(lightHex: 0xE4E4E4, darkHex: 0x050505)",
+      "  static let urlBar = DynamicColor(lightColor: .white, darkColor: .black)",
+      "  static var ultramarine: UIColor {",
+      "    UIColor.byRGBHex(",
+      "      light: 0x2267F5,",
+      "      lightHighContrast: 0x0A43B9,",
+      "      dark: 0x2D70FA,",
+      "    )",
+      "  }",
+      "  static let faded = DynamicColor(lightColor: .white, darkColor: .black, alpha: 0.5)",
+      "  static var point: HexPoint {",
+      "    HexPoint(",
+      "      light: 0x2267F5,",
+      "      dark: 0x2D70FA,",
+      "    )",
+      "  }",
+      "}",
+    ];
+    const pair = (light: string, dark: string, line: number, darkLine = line) => ({
+      light: { value: light, at: `App/Theme.swift:${line + 1}` },
+      dark: { value: dark, at: `App/Theme.swift:${darkLine + 1}` },
+    });
+    const { reading } = await read(APPS.swift.files(lines), {
+      colors: {
+        "Palette.backdrop": pair("#e4e4e4", "#050505", 2),
+        "Palette.urlBar": pair("#ffffff", "#000000", 3),
+        // Each on its own line of a call over several.
+        "Palette.ultramarine": pair("#2267f5", "#2d70fa", 6, 8),
+        // An opacity neither color holds.
+        "Palette.faded": pair("#ffffff", "#000000", 11),
+        // Not a call that makes a color, whatever its labels say.
+        "Palette.point": pair("#2267f5", "#2d70fa", 14, 15),
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["Palette.faded", "Palette.point"]);
+  });
+});
+
+describe("agent map: a nested key named the way Tailwind joins it", () => {
+  it("reads `gray-50` as the `50` of `gray`, and a key with a dash as itself", async () => {
+    const lines = [
+      "export const colors = {",
+      "  gray: {",
+      "    50: 'hsl(0, 0%, 97.5%)',",
+      "    'ring-text': '#112233',",
+      "  },",
+      "  grayDark: {",
+      "    50: '#111113',",
+      "  },",
+      "};",
+    ];
+    const at = (index: number) => `src/theme.ts:${index + 2}`;
+    const { reading } = await read(APPS.js.files(lines), {
+      colors: {
+        "gray-50": { light: { value: "#f9f9f9", at: at(2) }, dark: { value: "#111113", at: at(6) } },
+        // The dark object named whole.
+        "grayDark-50": { light: { value: "#111113", at: at(6) } },
+        "gray.ring-text": { light: { value: "#112233", at: at(3) } },
+        // No `100` there: the line's color is another's.
+        "gray-100": { light: { value: "#f9f9f9", at: at(2) } },
+        // A `50` of another's.
+        "blue-50": { light: { value: "#f9f9f9", at: at(2) } },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["gray-100", "blue-50"]);
+  });
+
+  it("doesn't read a ternary's branch on its own line as a key", async () => {
+    const lines = ["export const colors = {", "  gray: { base: flag ?", "    50 : '#112233' },", "};"];
+    const { reading } = await read(APPS.js.files(lines), {
+      colors: { "gray-50": { light: { value: "#112233", at: "src/theme.ts:4" } } },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["gray-50"]);
+    for (const between of [[], [`  /* ${"x".repeat(220)} */`]]) {
+      const spacing = await read(
+        APPS.js.files(["export const space = { base: flag ?", ...between, "  1 : 4 };"]),
+        {
+          spacing: { "space[1]": { value: 4, at: `src/theme.ts:${3 + between.length}` } },
+        },
+      );
+      expect(spacing.reading.unconfirmed.map((u) => u.reference)).toEqual(["space[1]"]);
+    }
+  });
+
+  it("doesn't read a path in a type", async () => {
+    const { reading } = await read(APPS.js.files(["type Colors = {", "  gray: { 50: '#112233' };", "};"]), {
+      colors: { "gray-50": { light: { value: "#112233", at: "src/theme.ts:3" } } },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["gray-50"]);
+  });
+
+  it("doesn't read a path through an object something goes on from", async () => {
+    const { reading } = await read(
+      APPS.js.files(["export const colors = {", "  gray: { 50: '#112233' }[50],", "};"]),
+      {
+        colors: { "gray-50": { light: { value: "#112233", at: "src/theme.ts:3" } } },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["gray-50"]);
+  });
+
+  it("reads a JSON key's path, and not a ternary's branch as a key", async () => {
+    const files = {
+      ...APPS.js.files([
+        "export const colors = flag ?",
+        "  gray : {",
+        "  50: '#112233',",
+        "};",
+        'export const other = flag ? "a,gray" : {',
+        "  50: '#112233',",
+        "};",
+      ]),
+      "src/colors.json": '{\n  "gray": {\n    "50": "#445566"\n  }\n}',
+    };
+    const { reading } = await read(files, {
+      colors: {
+        "gray-50": { light: { value: "#445566", at: "src/colors.json:3" } },
+        "colors.gray-50": { light: { value: "#112233", at: "src/theme.ts:4" } },
+        "other.gray-50": { light: { value: "#112233", at: "src/theme.ts:7" } },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["colors.gray-50", "other.gray-50"]);
+  });
+});
+
+describe("agent map: a palette enum and the colors made from it", () => {
+  const lines = [
+    "enum ColorStudio: String {",
+    '  case pink90 = "4f092a"',
+    '  case gray50 = "646970"',
+    '  case gray30 = "8c8f94"',
+    "}",
+    '@available(*, deprecated, message: "enum Palette: String")',
+    "enum Code: String {",
+    '  case pink90 = "4f092a"',
+    "}",
+    "enum ProtocolOrdering: String {",
+    '  case first = "abcdef"',
+    "}",
+    "enum PaletteIDs: String {",
+    "  enum ID: Swift.String {",
+    '    case pink90 = "4f092a"',
+    "  }",
+    "}",
+    "extension UIColor {",
+    "  static var secondaryText: UIColor {",
+    "    UIColor(lightColor: .gray50, darkColor: .gray30)",
+    "  }",
+    "  static var tint: UIColor {",
+    "    UIColor(studioColor: .pink90)",
+    "  }",
+    "}",
+  ];
+  const at = (index: number) => `App/Theme.swift:${index + 2}`;
+  const color = (value: string, index: number) => ({ light: { value, at: at(index) } });
+
+  it("reads hex digits without a `#` as colors only in an enum named for colors", async () => {
+    const { reading } = await read(APPS.swift.files(lines), {
+      colors: {
+        "ColorStudio.pink90": color("#4f092a", 1),
+        "Code.pink90": color("#4f092a", 7),
+        // Not an enum of colors, though its name has the letters.
+        "ProtocolOrdering.first": color("#abcdef", 10),
+        // In an enum of its own, though inside a palette's.
+        "PaletteIDs.ID.pink90": color("#4f092a", 14),
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual([
+      "Code.pink90",
+      "ProtocolOrdering.first",
+      "PaletteIDs.ID.pink90",
+    ]);
+  });
+
+  it("reads a pair of names through the names", async () => {
+    const {
+      reading,
+      tokens,
+      at: written,
+    } = await read(APPS.swift.files(lines), {
+      colors: {
+        "ColorStudio.pink90": color("#4f092a", 1),
+        "ColorStudio.gray50": color("#646970", 2),
+        "ColorStudio.gray30": color("#8c8f94", 3),
+        "UIColor.secondaryText": {
+          light: { value: "#646970", at: at(18) },
+          dark: { value: "#8c8f94", at: at(18) },
+        },
+      },
+    });
+    expect(reading.unconfirmed).toEqual([]);
+    const text = tokens?.colors.find((c) => c.reference === "UIColor.secondaryText");
+    expect(text).toMatchObject({ light: "#646970", dark: "#8c8f94" });
+    // Each is where the palette writes it, reached through its name.
+    expect(written(text?.locations?.dark)).toBe("8c8f94");
+  });
+
+  it("refuses a side the name gives another value, and a call of the app's own given one name", async () => {
+    const { reading } = await read(APPS.swift.files(lines), {
+      colors: {
+        "ColorStudio.pink90": color("#4f092a", 1),
+        "ColorStudio.gray50": color("#646970", 2),
+        "ColorStudio.gray30": color("#8c8f94", 3),
+        // The dark side is gray30's, not gray50's.
+        "UIColor.secondaryText": {
+          light: { value: "#646970", at: at(18) },
+          dark: { value: "#646970", at: at(18) },
+        },
+        // Its initializer may change the color.
+        "UIColor.tint": color("#4f092a", 21),
+      },
+    });
+    expect(reading.unconfirmed.map((u) => [u.reference, u.kind])).toEqual([
+      ["UIColor.secondaryText", "other-value"],
+      ["UIColor.tint", "no-color"],
+    ]);
+  });
+});
+
+describe("agent map: a color by its asset's generated symbol", () => {
+  const colorset = (red: string) =>
+    JSON.stringify(
+      {
+        colors: [
+          {
+            idiom: "universal",
+            color: {
+              "color-space": "srgb",
+              components: { red, green: "0x66", blue: "0xCC", alpha: "1.000" },
+            },
+          },
+        ],
+      },
+      null,
+      2,
+    );
+  const lines = [
+    "enum Palette {",
+    "  static let blue500 = UIColor(resource: .blue500Light)",
+    "  static let bone = Asset.Colors.Base.bone.color",
+    "  static let system = Color(.red)",
+    "  static let blue500Light = UIColor(red: 1, green: 0, blue: 0, alpha: 1)",
+    "}",
+  ];
+  const files = {
+    ...APPS.swift.files(lines),
+    "App/Assets.xcassets/Blue500Light.colorset/Contents.json": colorset("0x33"),
+    "App/Assets.xcassets/Base/Bone.colorset/Contents.json": colorset("0x44"),
+    "App/Assets.xcassets/Red.colorset/Contents.json": colorset("0x55"),
+  };
+  const color = (value: string, index: number) => ({ light: { value, at: `App/Theme.swift:${index + 2}` } });
+
+  it("reads Xcode's and SwiftGen's symbols as the asset's color, and `Color(.red)` as the system's", async () => {
+    const { reading } = await read(files, {
+      colors: {
+        "Palette.blue500": color("#3366cc", 1),
+        "Palette.bone": color("#4466cc", 2),
+        "Palette.system": color("#5566cc", 3),
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["Palette.system"]);
+  });
+
+  it("reads a SwiftGen symbol in its folders, and refuses a constant mapped as the asset", async () => {
+    const { reading } = await read(
+      {
+        ...APPS.swift.files([
+          "enum Palette {",
+          "  static let warm = Asset.Colors.Warm.bone.color",
+          "  static let any = Asset.Colors.bone.color",
+          "  static let Bone = UIColor(red: 1, green: 0, blue: 0, alpha: 1)",
+          "  static let fake = UIColor(resource: .bone)",
+          "  static let deep = Asset.Colors.Cool.leaf.color",
+          "  static let invented = UIColor(resource: .fake)",
+          "}",
+        ]),
+        "App/Cool/Assets.xcassets/Warm/Leaf.colorset/Contents.json": colorset("0x55"),
+        "App/Assets.xcassets/Warm/Bone.colorset/Contents.json": colorset("0x33"),
+        "App/Assets.xcassets/Bone.colorset/Contents.json": colorset("0x44"),
+      },
+      {
+        colors: {
+          "Palette.warm": color("#3366cc", 1),
+          // The one in no folder.
+          "Palette.any": color("#4466cc", 2),
+          // In the folder's own folder, not the one it names.
+          "Palette.deep": color("#5566cc", 5),
+          // A name the map gives an asset isn't the asset's.
+          'Color("Fake")': {
+            light: { value: "#4466cc", at: "App/Assets.xcassets/Bone.colorset/Contents.json:3" },
+          },
+          "Palette.invented": color("#4466cc", 6),
+          // The code's own constant of the name, confirmed as itself, not as the asset.
+          'Color("Bone")': color("#ff0000", 3),
+          "Palette.fake": color("#ff0000", 4),
+        },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual([
+      "Palette.deep",
+      "Palette.invented",
+      "Palette.fake",
+    ]);
+  });
+
+  it("reads only the symbol generated for the name, and the asset as its catalog gives it", async () => {
+    const { reading } = await read(
+      {
+        ...APPS.swift.files([
+          "enum Palette {",
+          "  static let original = UIColor(resource: .bone)",
+          "  static let faded = original.withAlphaComponent(0.5)",
+          "  static let again = UIColor(resource: .bone)",
+          "  static let misspelled = UIColor(resource: .b_one)",
+          "}",
+        ]),
+        "App/Assets.xcassets/Bone.colorset/Contents.json": colorset("0x44"),
+      },
+      {
+        colors: {
+          "Palette.original": color("#4466cc", 1),
+          "Palette.faded": color("#4466cc80", 2),
+          "Palette.again": color("#4466cc", 3),
+          "Palette.misspelled": color("#4466cc", 4),
+        },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["Palette.misspelled"]);
+  });
+
+  it("doesn't take an asset's light for its dark through a name given only its light", async () => {
+    const withDark = JSON.stringify(
+      {
+        colors: [
+          {
+            idiom: "universal",
+            color: { components: { red: "0x44", green: "0x66", blue: "0xCC", alpha: "1.000" } },
+          },
+          {
+            idiom: "universal",
+            appearances: [{ appearance: "luminosity", value: "dark" }],
+            color: { components: { red: "0x11", green: "0x66", blue: "0xCC", alpha: "1.000" } },
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    const { reading } = await read(
+      {
+        ...APPS.swift.files([
+          "enum Palette {",
+          "  static let original = UIColor(resource: .bone)",
+          "  static let again = original",
+          "}",
+        ]),
+        "App/Assets.xcassets/Bone.colorset/Contents.json": withDark,
+      },
+      {
+        colors: {
+          "Palette.original": color("#4466cc", 1),
+          "Palette.again": {
+            light: { value: "#4466cc", at: "App/Theme.swift:4" },
+            dark: { value: "#4466cc", at: "App/Theme.swift:4" },
+          },
+        },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["Palette.again"]);
+  });
+
+  it("leaves a symbol of two assets unread, though they're one color", async () => {
+    const { reading } = await read(
+      {
+        ...APPS.swift.files(["enum Palette {", "  static let bone = UIColor(resource: .bone)", "}"]),
+        "App/Assets.xcassets/Base/Bone.colorset/Contents.json": colorset("0x44"),
+        "App/Assets.xcassets/Warm/Bone.colorset/Contents.json": colorset("0x44"),
+      },
+      { colors: { "Palette.bone": color("#4466cc", 1) } },
+    );
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["Palette.bone"]);
+  });
+
+  it("refuses another value than the asset's, though a constant of the symbol's name gives it", async () => {
+    const { reading } = await read(files, {
+      colors: { "Palette.blue500Light": color("#ff0000", 4), "Palette.blue500": color("#ff0000", 1) },
+    });
+    expect(reading.unconfirmed.map((u) => [u.reference, u.kind])).toEqual([
+      ["Palette.blue500", "other-value"],
+    ]);
+  });
+});
+
+describe("agent map: many keys in a TypeScript file", () => {
+  it("speed: tells each from a type quickly", async () => {
+    const count = 6000;
+    const lines = Array.from({ length: count }, (_, i) => `export const s${i} = [0, ${i}];`);
+    const spacing = Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [`s${i}[1]`, { value: i, at: `src/theme.ts:${i + 2}` }]),
+    );
+    const started = performance.now();
+    const { reading } = await read(APPS.js.files(lines), { spacing });
+    expect(performance.now() - started).toBeLessThan(8000);
+    expect(reading.confirmed).toBe(count);
+  });
+});
+
+describe("agent map: palette cases at scale", () => {
+  it("speed: reads thousands of cases after thousands of other scopes quickly, in files taken in turn", async () => {
+    const { colorValue } = await import("../../src/scan/map-values.js");
+    const count = 4000;
+    const code = [
+      ...Array.from({ length: count }, (_, i) => `struct S${i} { let a = 1 }`),
+      "enum ColorStudio: String {",
+      ...Array.from({ length: count }, (_, i) => `  case c${i} = "abcdef"`),
+      "}",
+    ].join("\n");
+    const spansOf = (text: string) =>
+      [...text.matchAll(/"abcdef"/g)].map((m) => ({ start: m.index, end: m.index + 8 }));
+    // Entries alternate between two files.
+    const other = code.replace("ColorStudio", "OtherColors");
+    const [spans, otherSpans] = [spansOf(code), spansOf(other)];
+    const started = performance.now();
+    spans.forEach((span, i) => {
+      expect(colorValue("App/Theme.swift", code, span, "light")).toBeDefined();
+      expect(colorValue("App/Other.swift", other, otherSpans[i] ?? span, "light")).toBeDefined();
+    });
+    expect(performance.now() - started).toBeLessThan(2000);
   });
 });
 
@@ -1876,5 +2680,711 @@ describe("agent map: unlisted tokens on a shared line, or in a theme", () => {
       },
     );
     expect(reading.unlisted.map((u) => u.reference)).not.toContain("Theme.surfaceDark");
+  });
+});
+
+describe("agent map: an array's element", () => {
+  it("is only a number written whole, not one in an object", async () => {
+    const { reading } = await read(APPS.js.files(["export const space = [0, { size: 4 }, 8];"]), {
+      spacing: {
+        "space[1]": { value: 4, at: "src/theme.ts:2" },
+        "space[2]": { value: 8, at: "src/theme.ts:2" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["space[1]"]);
+    const regex = await read(APPS.js.files(["export const space = [/a,b/, 4, 8];"]), {
+      spacing: { "space[2]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(regex.reading.unconfirmed.map((u) => u.reference)).toEqual(["space[2]"]);
+    // A template nesting another: `${`a,b`}`, written in two parts for no placeholder here.
+    const nested = ["export const space = [`$", "{`a,b`}`, 4, 8];"].join("");
+    const template = await read(APPS.js.files([nested]), {
+      spacing: { "space[2]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(template.reading.unconfirmed.map((u) => u.reference)).toEqual(["space[2]"]);
+    for (const value of [
+      "[0, 4][1]",
+      "[0, 4].slice(1)[0]",
+      "[0, 4]\n[1]",
+      `[0, 4]\n/* ${"x".repeat(220)} */\n[1]`,
+    ]) {
+      const { reading: subscripted } = await read(APPS.js.files([`export const space = ${value};`]), {
+        spacing: { "space[0]": { value: 0, at: "src/theme.ts:2" } },
+      });
+      expect(subscripted.unconfirmed.map((u) => u.reference)).toEqual(["space[0]"]);
+    }
+  });
+
+  it("isn't a numeric key of an object that's another element", async () => {
+    const { reading } = await read(APPS.js.files(["export const space = [0, { 1: 4 }, 8];"]), {
+      spacing: { "space[1]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["space[1]"]);
+    for (const value of [
+      "{ 1: 4 }?.[1]",
+      "[0, 4]\n?.[1]",
+      "{ 1: 4 } && { 2: 8 }",
+      "{ 1: 4 } as const && { 1: 8 }",
+      "{ 1: 4 } satisfies Scale && { 1: 8 }",
+      "{ 1: 4 } as Record<number, number> && other as Record<number, number>",
+    ]) {
+      const chained = await read(APPS.js.files([`export const space = ${value};`]), {
+        spacing: { "space[1]": { value: 4, at: "src/theme.ts:2" } },
+      });
+      expect(chained.reading.unconfirmed.map((u) => u.reference)).toEqual(["space[1]"]);
+    }
+    const subscripted = await read(APPS.js.files(["export const space = { 1: 4 }[1];"]), {
+      spacing: { "space[1]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(subscripted.reading.unconfirmed.map((u) => u.reference)).toEqual(["space[1]"]);
+    const unended = await read(APPS.js.files(["export const spacing = { 1: 4 }", "export const other = 1"]), {
+      spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(unended.reading.unconfirmed).toEqual([]);
+    for (const type of [
+      "as const",
+      "satisfies Record<number, number>",
+      "as Scale",
+      "as Record<string, Scale<1>>",
+    ]) {
+      const typed = await read(APPS.js.files([`export const spacing = { 1: 4 } ${type};`]), {
+        spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } },
+      });
+      expect(typed.reading.unconfirmed).toEqual([]);
+    }
+    const decimal = await read(APPS.js.files(["export const spacing = { '1.0': 4, 1: 8 };"]), {
+      spacing: { "spacing[1.0]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(decimal.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1.0]"]);
+    const declared = await read(APPS.js.files(["export const spacing = { 1.0: 4 };"]), {
+      spacing: {
+        "spacing['1.0']": { value: 4, at: "src/theme.ts:2" },
+        "spacing[1]": { value: 4, at: "src/theme.ts:2" },
+      },
+    });
+    expect(declared.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing['1.0']"]);
+    const repeated = await read(APPS.js.files(["export const spacing = { 1: 4, 2: 8 };"]), {
+      spacing: { "spacing[1][1]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(repeated.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1][1]"]);
+    for (const value of ['["1: 4,"]', '[...base, "1: 4,"]']) {
+      const missing = await read(APPS.js.files([`export const space = ${value};`]), {
+        spacing: { "space[1]": { value: 4, at: "src/theme.ts:2" } },
+      });
+      expect(missing.reading.unconfirmed.map((u) => u.reference)).toEqual(["space[1]"]);
+    }
+    const started = performance.now();
+    const commented = await read(
+      APPS.js.files([`export const spacing = { 1: 4 } /* ${" ".repeat(64000)} */ + other;`]),
+      { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } } },
+    );
+    expect(commented.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    expect(performance.now() - started).toBeLessThan(3000);
+    const destructured = await read(
+      APPS.js.files([
+        "const supplied = { spacing: { 1: 8 } };",
+        "const { spacing = { 1: 4, 2: 6 } } = supplied;",
+      ]),
+      { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:3" } } },
+    );
+    expect(destructured.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    const multiline = await read(
+      APPS.js.files(["const {", "  spacing = { 1: 4 }", "} = { spacing: { 1: 8 } };"]),
+      { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:3" } } },
+    );
+    expect(multiline.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    for (const pattern of [
+      ["const [", "  spacing = { 1: 4 }", "] = [{ 1: 8 }];"],
+      ["const { outer: {", "  spacing = { 1: 4 }", "} } = supplied;"],
+      ["const {", "  spacing = [0, 4]", "} = { spacing: [0, 8] };"],
+    ]) {
+      const nested = await read(APPS.js.files(pattern), {
+        spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:3" } },
+      });
+      expect(nested.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    }
+    for (const type of [
+      "type Theme = {",
+      "interface Theme {",
+      "type Theme = Record<string, unknown> & {",
+      "type Theme = ({",
+      "export const theme: {",
+      "type Theme = { mode: string } & {",
+      "type Theme = { mode: string } | {",
+      'type Theme = Omit<{ mode: string }, "mode"> & {',
+      'type Theme = { mode: "{" } & {',
+    ]) {
+      const typed = await read(
+        APPS.js.files([
+          type,
+          "  spacing: [0, 4];",
+          "  sizes: { 1: 4 };",
+          "};",
+          "export const spacing = [0, 8];",
+        ]),
+        {
+          spacing: {
+            "spacing[1]": { value: 4, at: "src/theme.ts:3" },
+            "sizes[1]": { value: 4, at: "src/theme.ts:4" },
+          },
+        },
+      );
+      expect(typed.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]", "sizes[1]"]);
+    }
+    for (const before of ["const identity = <T,>(x: T) => x;", "const one = <number>1;"]) {
+      const generic = await read(
+        APPS.js.files([
+          before,
+          "type Theme = {",
+          "  spacing: [0, 4];",
+          "};",
+          "export const spacing = [0, 8];",
+        ]),
+        { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:4" } } },
+      );
+      expect(generic.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    }
+    const regex = await read(APPS.js.files(["export const pattern = /const spacing = { 1: 4, 2: 8 };/;"]), {
+      spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(regex.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    const deep = await read(
+      APPS.js.files([
+        `export const sum = ${Array(6000).fill("1").join(" + ")};`,
+        "export const spacing = [0, 4];",
+      ]),
+      { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:3" } } },
+    );
+    expect(deep.reading.unconfirmed).toEqual([]);
+    // Syntax nested past TypeScript's stack: nothing in the file is read as a value, rather than the check failing.
+    const { outsideValues } = await import("../../src/scan/map-values.js");
+    const deeplyNested = `const x = ${"(".repeat(5000)}0${")".repeat(5000)};\nconst spacing = [0, 4];`;
+    expect(outsideValues("src/theme.ts", deeplyNested, deeplyNested.indexOf("[0, 4]"))).toBe(true);
+    const jsx = await read(
+      {
+        ...APPS.js.files([]),
+        "src/page.tsx": "export const page = <div>const spacing = [0, 4];</div>;",
+      },
+      { spacing: { "spacing[1]": { value: 4, at: "src/page.tsx:1" } } },
+    );
+    expect(jsx.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    const attribute = await read(
+      {
+        ...APPS.js.files([]),
+        "src/page.tsx": 'export const page = <div title="\nconst spacing = [0, 4];\n" />;',
+      },
+      { spacing: { "spacing[1]": { value: 4, at: "src/page.tsx:2" } } },
+    );
+    expect(attribute.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    const afterInterface = await read(
+      APPS.js.files([
+        "interface State {",
+        "  dark: boolean",
+        "}",
+        "",
+        "export const spacing = {",
+        "  1: 4,",
+        "}",
+      ]),
+      { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:7" } } },
+    );
+    expect(afterInterface.reading.unconfirmed).toEqual([]);
+    const keyed = await read(APPS.js.files(["export const spacing = { 1: 4, 2: 8 };"]), {
+      spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(keyed.reading.unconfirmed).toEqual([]);
+  });
+
+  it("checks a fractional key's object too, and a ternary's branch isn't one", async () => {
+    const { reading } = await read(APPS.js.files(["export const space = [0, { 0.5: 4 }, 8];"]), {
+      spacing: { "space[0.5]": { value: 4, at: "src/theme.ts:2" } },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["space[0.5]"]);
+    const ternary = await read(
+      APPS.js.files(["const other = { 1: 99 };", "export const spacing = flag ? other : {", "  1: 4,", "};"]),
+      { spacing: { "other[1]": { value: 4, at: "src/theme.ts:4" } } },
+    );
+    expect(ternary.reading.unconfirmed.map((u) => u.reference)).toEqual(["other[1]"]);
+  });
+
+  it("checks a quoted key's object, a color's too, and reads one of a typed object", async () => {
+    const { reading } = await read(
+      APPS.js.files([
+        "export const space = [0, { 1: 4 }, 8];",
+        "export const colors = [0, { 1: '#112233' }];",
+        "export const sizes: Record<string, number> = { 1: 4 };",
+      ]),
+      {
+        spacing: {
+          "space['1']": { value: 4, at: "src/theme.ts:2" },
+          "sizes[1]": { value: 4, at: "src/theme.ts:4" },
+        },
+        colors: { "colors[1]": { light: { value: "#112233", at: "src/theme.ts:3" } } },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["colors[1]", "space['1']"]);
+    const nested = await read(APPS.js.files(["const unrelated = { 1: 4, 2: '#112233' };"]), {
+      spacing: { "theme['spacing']['1']": { value: 4, at: "src/theme.ts:2" } },
+      colors: { "theme['colors']['2']": { light: { value: "#112233", at: "src/theme.ts:2" } } },
+    });
+    expect(nested.reading.unconfirmed.length).toBe(2);
+    const near = await read(
+      APPS.js.files([
+        "export const unrelated = {",
+        "  10: 4,",
+        "  20: '#112233',",
+        "};",
+        "export const boxed = { 1: { size: 4 }, 0.5: { size: 8 } };",
+      ]),
+      {
+        spacing: {
+          "spacing[1]": { value: 4, at: "src/theme.ts:3" },
+          "boxed[1]": { value: 4, at: "src/theme.ts:6" },
+          "boxed['1']": { value: 4, at: "src/theme.ts:6" },
+          "boxed[0.5]": { value: 8, at: "src/theme.ts:6" },
+        },
+        colors: { "colors[2]": { light: { value: "#112233", at: "src/theme.ts:4" } } },
+      },
+    );
+    expect(near.reading.unconfirmed.length).toBe(5);
+  });
+
+  it("isn't read again from a key that's the index", async () => {
+    const { reading } = await read(APPS.js.files(["export const spacing = {", "  1: [4, 8],", "};"]), {
+      spacing: { "spacing[1]": { value: 8, at: "src/theme.ts:3" } },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+  });
+});
+
+describe("agent map: Android dimensions and arrays", () => {
+  const files = (styles: string[]) => ({
+    "app/src/main/java/a/Main.kt":
+      'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
+    "app/src/main/res/values/styles.xml": ["<resources>", ...styles, "</resources>"].join("\n"),
+    "app/src/main/res/values/dimens.xml": [
+      "<resources>",
+      '  <dimen name="text_large">22sp</dimen>',
+      "</resources>",
+    ].join("\n"),
+  });
+
+  it("reads a size through `@dimen/` from its own module before another's", async () => {
+    const { reading } = await read(
+      {
+        ...files([
+          '  <style name="Title">',
+          '    <item name="android:textSize">@dimen/title</item>',
+          "  </style>",
+        ]),
+        "app/src/main/res/values/dimens.xml": '<resources>\n  <dimen name="title">22sp</dimen>\n</resources>',
+        "other/src/main/res/values/dimens.xml":
+          '<resources>\n  <dimen name="title">99sp</dimen>\n</resources>',
+      },
+      { textStyles: { "@style/Title": { size: 22, at: "app/src/main/res/values/styles.xml:2" } } },
+    );
+    expect(reading.unconfirmed).toEqual([]);
+  });
+
+  it("reads an item with other attributes, and leaves a weight it can't read unconfirmed", async () => {
+    const style = (items: string[]) =>
+      files([
+        '  <style name="Title">',
+        '    <item name="android:textSize">22sp</item>',
+        ...items,
+        "  </style>",
+      ]);
+    const map = (weight: string) => ({
+      textStyles: { "@style/Title": { size: 22, weight, at: "app/src/main/res/values/styles.xml:2" } },
+    });
+    const targeted = await read(
+      style(['    <item name="android:textFontWeight" tools:targetApi="28">700</item>']),
+      map("regular"),
+    );
+    expect(targeted.reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+    for (const items of [
+      [
+        '    <item name="android:textStyle">bold</item>',
+        '    <item name="android:textFontWeight">@integer/w</item>',
+      ],
+      [
+        '    <item name="android:textFontWeight">@integer/w</item>',
+        '    <item name="android:textStyle">bold</item>',
+      ],
+    ]) {
+      const { tokens } = await read(style(items), map("bold"));
+      expect(tokens?.typeStyles.find((s) => s.reference === "@style/Title")?.inherits).toContain("weight");
+    }
+  });
+
+  it("follows a dimension given as another's, and takes no other module's for one it can't read", async () => {
+    const style = files([
+      '  <style name="Title">',
+      '    <item name="android:textSize">@dimen/title</item>',
+      "  </style>",
+    ]);
+    const local = (value: string) => ({
+      ...style,
+      "app/src/main/res/values/dimens.xml": `<resources>\n  <dimen name="title">${value}</dimen>\n  <dimen name="actual">30sp</dimen>\n</resources>`,
+      "other/src/main/res/values/dimens.xml": '<resources>\n  <dimen name="title">22sp</dimen>\n</resources>',
+    });
+    const map = (size: number) => ({
+      textStyles: { "@style/Title": { size, at: "app/src/main/res/values/styles.xml:2" } },
+    });
+    expect((await read(local("@dimen/actual"), map(30))).reading.unconfirmed).toEqual([]);
+    expect((await read(local("@dimen/actual"), map(22))).reading.unconfirmed.map((u) => u.kind)).toEqual([
+      "other-value",
+    ]);
+    expect((await read(local("?attr/size"), map(22))).reading.unconfirmed.length).toBe(1);
+  });
+
+  it("takes a local dimension however it's written, before another module's", async () => {
+    const style = files([
+      '  <style name="Title">',
+      '    <item name="android:textSize">@dimen/title</item>',
+      "  </style>",
+    ]);
+    for (const local of [
+      "<item name=\"title\" type='dimen'>30sp</item>",
+      "<dimen name='title'>30sp</dimen>",
+      '<dimen name = "title">\n    30sp\n  </dimen>',
+      '<dimen\n    name="title">30sp</dimen>',
+      '<item\n    name="title"\n    type="dimen">30sp</item>',
+    ]) {
+      const { reading } = await read(
+        {
+          ...style,
+          "app/src/main/res/values/dimens.xml": `<resources>\n  ${local}\n</resources>`,
+          "other/src/main/res/values/dimens.xml":
+            '<resources>\n  <dimen name="title">22sp</dimen>\n</resources>',
+        },
+        { textStyles: { "@style/Title": { size: 22, at: "app/src/main/res/values/styles.xml:2" } } },
+      );
+      expect(reading.unconfirmed.length).toBe(1);
+    }
+  });
+
+  it("reads a dimension from the main resources, not a build variant's", async () => {
+    const style = [
+      '  <style name="Title">',
+      '    <item name="android:textSize">@dimen/title</item>',
+      "  </style>",
+    ];
+    const debug = {
+      "app/src/debug/res/values/dimens.xml": '<resources>\n  <dimen name="title">30sp</dimen>\n</resources>',
+    };
+    const map = { textStyles: { "@style/Title": { size: 22, at: "app/src/main/res/values/styles.xml:2" } } };
+    const sameFile = await read(
+      { ...files([...style, '  <dimen name="title">22sp</dimen>']), ...debug },
+      map,
+    );
+    expect(sameFile.reading.unconfirmed).toEqual([]);
+    const sibling = await read(
+      {
+        ...files(style),
+        "app/src/main/res/values/dimens.xml": '<resources>\n  <dimen name="title">22sp</dimen>\n</resources>',
+        ...debug,
+      },
+      map,
+    );
+    expect(sibling.reading.unconfirmed).toEqual([]);
+    // A module at the repo's root, its variant's dimension the only one there.
+    const root = await read(
+      {
+        "src/main/java/a/Main.kt":
+          'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
+        "src/main/res/values/styles.xml": ["<resources>", ...style, "</resources>"].join("\n"),
+        "src/debug/res/values/dimens.xml": '<resources>\n  <dimen name="title">30sp</dimen>\n</resources>',
+        "lib/src/main/res/values/dimens.xml": '<resources>\n  <dimen name="title">22sp</dimen>\n</resources>',
+      },
+      { textStyles: { "@style/Title": { size: 30, at: "src/main/res/values/styles.xml:2" } } },
+    );
+    expect(root.reading.unconfirmed.length).toBe(1);
+  });
+
+  it("follows a dimension's alias from the style's own module first", async () => {
+    const { reading } = await read(
+      {
+        ...files([
+          '  <style name="Title">',
+          '    <item name="android:textSize">@dimen/title</item>',
+          "  </style>",
+        ]),
+        "app/src/main/res/values/dimens.xml":
+          '<resources>\n  <dimen name="actual">30sp</dimen>\n</resources>',
+        "lib/src/main/res/values/dimens.xml":
+          '<resources>\n  <dimen name="title">@dimen/actual</dimen>\n  <dimen name="actual">22sp</dimen>\n</resources>',
+      },
+      { textStyles: { "@style/Title": { size: 22, at: "app/src/main/res/values/styles.xml:2" } } },
+    );
+    expect(reading.unconfirmed.length).toBe(1);
+  });
+
+  it("reads attributes with spaces around their `=`", async () => {
+    const { reading } = await read(
+      files([
+        '  <style name = "Title" parent = "Base">',
+        '    <item name = "android:textSize">22sp</item>',
+        '    <item name = "android:textStyle">bold</item>',
+        "  </style>",
+      ]),
+      {
+        textStyles: {
+          "@style/Title": { size: 22, weight: "regular", at: "app/src/main/res/values/styles.xml:2" },
+        },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+  });
+
+  it("reads items and a parent in single quotes", async () => {
+    const { reading } = await read(
+      files([
+        "  <style name=\"Title\" parent='Base'>",
+        "    <item name='android:textSize'>22sp</item>",
+        "    <item name='android:textStyle'>bold</item>",
+        "  </style>",
+      ]),
+      {
+        textStyles: {
+          "@style/Title": { size: 22, weight: "regular", at: "app/src/main/res/values/styles.xml:2" },
+        },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+    const plain = await read(
+      files([
+        "  <style name=\"Title\" parent='Base'>",
+        "    <item name='android:textSize'>22sp</item>",
+        "  </style>",
+      ]),
+      {
+        textStyles: {
+          "@style/Title": { size: 22, family: "system", at: "app/src/main/res/values/styles.xml:2" },
+        },
+      },
+    );
+    expect(plain.tokens?.typeStyles.find((s) => s.reference === "@style/Title")?.inherits).toContain(
+      "family",
+    );
+  });
+
+  it("reads AppCompat's `fontFamily`, and leaves a family two items give differently unread", async () => {
+    const map = {
+      textStyles: {
+        "@style/Title": { size: 22, family: "system", at: "app/src/main/res/values/styles.xml:2" },
+      },
+    };
+    const style = (items: string[]) =>
+      files([
+        '  <style name="Title">',
+        '    <item name="android:textSize">22sp</item>',
+        ...items,
+        "  </style>",
+      ]);
+    const appCompat = await read(style(['    <item name="fontFamily">serif</item>']), map);
+    expect(appCompat.reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+    const both = await read(
+      style([
+        '    <item name="android:fontFamily">serif</item>',
+        '    <item name="fontFamily">monospace</item>',
+      ]),
+      map,
+    );
+    expect(both.tokens?.typeStyles.find((s) => s.reference === "@style/Title")?.inherits).toContain("family");
+    const custom = await read(
+      style(['    <item name="android:textStyle">bold</item>', '    <item name="textStyle">normal</item>']),
+      {
+        textStyles: {
+          "@style/Title": { size: 22, weight: "regular", at: "app/src/main/res/values/styles.xml:2" },
+        },
+      },
+    );
+    expect(custom.reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+  });
+
+  it("leaves a style's parts unread for an item it can't read, and reads spaced items quickly", async () => {
+    const map = {
+      textStyles: {
+        "@style/Title": { size: 22, family: "system", at: "app/src/main/res/values/styles.xml:2" },
+      },
+    };
+    const { tokens } = await read(
+      files([
+        '  <style name="Title">',
+        '    <item name="android:textSize">22sp</item>',
+        '    <item name="android:fontFamily"><![CDATA[serif]]></item>',
+        "  </style>",
+      ]),
+      map,
+    );
+    expect(tokens?.typeStyles.find((s) => s.reference === "@style/Title")?.inherits).toContain("family");
+    for (const items of [
+      [
+        '    <item name="android:textStyle">normal</item>',
+        '    <item name="android:textFontWeight"><![CDATA[700]]></item>',
+      ],
+      [
+        '    <item name="android:textFontWeight"><![CDATA[700]]></item>',
+        '    <item name="android:textStyle">normal</item>',
+      ],
+    ]) {
+      const weighted = await read(
+        files([
+          '  <style name="Title">',
+          '    <item name="android:textSize">22sp</item>',
+          ...items,
+          "  </style>",
+        ]),
+        {
+          textStyles: {
+            "@style/Title": { size: 22, weight: "regular", at: "app/src/main/res/values/styles.xml:2" },
+          },
+        },
+      );
+      expect(weighted.reading.unconfirmed.map((u) => u.kind)).toEqual(["no-weight"]);
+    }
+    const started = performance.now();
+    await read(
+      files([
+        '  <style name="Title">',
+        `    <item name="android:textSize">${" ".repeat(4000)}22sp${" ".repeat(4000)}</item>`,
+        "  </style>",
+      ]),
+      map,
+    );
+    expect(performance.now() - started).toBeLessThan(3000);
+  });
+
+  it("reads a self-closing style's parent, though another style follows it on the line", async () => {
+    const { tokens } = await read(
+      files([
+        '  <style name="Base"><item name="android:textSize">22sp</item><item name="android:fontFamily">serif</item></style>',
+        '  <style name="Base.Child"/><style name="Other"><item name="android:textSize">14sp</item></style>',
+      ]),
+      {
+        textStyles: {
+          "@style/Base.Child": {
+            family: "system",
+            weight: "regular",
+            at: "app/src/main/res/values/styles.xml:3",
+          },
+        },
+      },
+    );
+    // Not the platform's font, which the parent's serif isn't.
+    expect(tokens?.typeStyles.find((s) => s.reference === "@style/Base.Child")?.family).not.toBe("System");
+  });
+
+  it("reads no style written inside CDATA text", async () => {
+    const { reading } = await read(
+      files([
+        '  <string name="example"><![CDATA[',
+        '    <style name="Title"><item name="android:textSize">99sp</item></style>',
+        "  ]]></string>",
+        '  <style name="Title">',
+        '    <item name="android:textSize">22sp</item>',
+        "  </style>",
+      ]),
+      { textStyles: { "@style/Title": { size: 99, at: "app/src/main/res/values/styles.xml:3" } } },
+    );
+    expect(reading.unconfirmed.length).toBe(1);
+  });
+
+  it("leaves a weight a variable font's axes may give unread", async () => {
+    for (const axes of ["'wght' 700", "@string/title_axes"]) {
+      const { reading } = await read(
+        files([
+          '  <style name="Title">',
+          '    <item name="android:textSize">22sp</item>',
+          `    <item name="android:fontVariationSettings">${axes}</item>`,
+          "  </style>",
+        ]),
+        {
+          textStyles: {
+            "@style/Title": { size: 22, weight: "regular", at: "app/src/main/res/values/styles.xml:2" },
+          },
+        },
+      );
+      expect(reading.unconfirmed.map((u) => u.kind)).toEqual(["no-weight"]);
+    }
+  });
+
+  it("reads a typeface as the style's family", async () => {
+    const { reading } = await read(
+      files([
+        '  <style name="Title">',
+        '    <item name="android:typeface">serif</item>',
+        '    <item name="android:textSize">22sp</item>',
+        "  </style>",
+      ]),
+      {
+        textStyles: {
+          "@style/Title": { size: 22, family: "system", at: "app/src/main/res/values/styles.xml:2" },
+        },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+  });
+
+  it("leaves to a text appearance what the style doesn't set", async () => {
+    const { tokens } = await read(
+      files([
+        '  <style name="Title">',
+        '    <item name="android:textAppearance">@style/Serif</item>',
+        '    <item name="android:textSize">22sp</item>',
+        "  </style>",
+      ]),
+      {
+        textStyles: {
+          "@style/Title": {
+            size: 22,
+            family: "system",
+            weight: "regular",
+            at: "app/src/main/res/values/styles.xml:2",
+          },
+        },
+      },
+    );
+    expect(tokens?.typeStyles.find((s) => s.reference === "@style/Title")?.inherits).toEqual([
+      "family",
+      "weight",
+    ]);
+  });
+
+  it("reads `textFontWeight` as the style's weight", async () => {
+    const { reading } = await read(
+      files([
+        '  <style name="Title">',
+        '    <item name="android:textSize">22sp</item>',
+        '    <item name="android:textFontWeight">700</item>',
+        "  </style>",
+      ]),
+      {
+        textStyles: {
+          "@style/Title": { size: 22, weight: "regular", at: "app/src/main/res/values/styles.xml:2" },
+        },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+  });
+
+  it("reads a size through `@dimen/` only from a dimension, and a dimension mapped as a style", async () => {
+    const { reading, tokens } = await read(
+      files([
+        '  <integer name="text_large">99</integer>',
+        '  <style name="Title">',
+        '    <item name="android:textSize">@dimen/text_large</item>',
+        "  </style>",
+      ]),
+      {
+        textStyles: {
+          "@style/Title": { size: 22, at: "app/src/main/res/values/styles.xml:3" },
+          "@dimen/text_large": { size: 22, at: "app/src/main/res/values/dimens.xml:2" },
+        },
+      },
+    );
+    expect(reading.unconfirmed).toEqual([]);
+    expect(tokens?.typeStyles.filter((s) => s.kind === "app").map((s) => s.size)).toEqual([22, 22]);
   });
 });

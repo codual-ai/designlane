@@ -13,6 +13,19 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Checking an agent's map reads more of how apps write their tokens:
+  - Swift: a palette enum's hex digits without a `#` (`case pink90 = "4f092a"`), a light and a dark given as names
+    (`UIColor(light: .gray70, dark: .gray60)`), an asset catalog color by its generated symbol
+    (`UIColor(resource: .blue500Light)`, `Asset.Colors.Base.bone.color`), an app's own call giving a light and a
+    dark color (`DynamicColor(lightHex: 0xE4E4E4, darkHex: 0x050505)`), a literal with opacity after it, and a case
+    of several names.
+  - Kotlin and Android: a value on the line below its `=`, a getter's value, a color resource, a copy at an opacity
+    of its own (`Blue50.copy(alpha = .5f)`), and an Android style's text size, family, typeface, `textStyle` and
+    `textFontWeight`, its size through `@dimen/` from its own module's main resources first, and what its parent or
+    text appearance gives left to them.
+  - JavaScript and JSON: a nested key named the way Tailwind joins it (`gray-50`), numeric keys, and an array's
+    element, each only where it's the object's or array's own: not in a type, a destructuring's default, a regex or
+    JSX text, nor a value something goes on from (`{ 1: 4 }[1]`).
 - `designlane/agent-check.json` also lists each token Designlane's own readers found that the agent's map leaves out
   (`unlisted`), with where, and `designlane prompt` asks the agent to add the ones that are tokens. It asks the agent to
   fix an entry Designlane couldn't confirm by giving the line its name is defined on, and to drop one only when the

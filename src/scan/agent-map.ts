@@ -7,22 +7,30 @@
 import path from "node:path";
 import { z } from "zod";
 import { type Color, showColor } from "../edit/color-value.js";
-import { languageOf } from "../edit/notation.js";
+import { type Language, languageOf } from "../edit/notation.js";
 import { colorOf } from "../frameworks/css-color.js";
 import { lineNumbers } from "../frameworks/source-text.js";
 import { withOpacityRounded } from "../frameworks/swiftui-colors.js";
 import { listFiles, readText, realPathInside } from "./files.js";
 import {
+  arrayElement,
   colorValue,
   type Definition,
   definitionAt as definitionOnLine,
   definitionsAt,
   type Found,
+  type FoundColor,
+  forgetScopes,
   holdsColor,
   isAssetCatalog,
+  keyHolding,
   lineAt,
+  lineStartsOf,
+  namedBefore,
   numberValue,
   openBrackets,
+  outsideValues,
+  ownerHolding,
   sizeName,
   type TextStyleValue,
   textStyleValue,
@@ -230,8 +238,8 @@ export async function applyMap(scan: ScanResult, json: unknown): Promise<MapRead
   try {
     return await readMap(scan, json);
   } finally {
-    // Each file's line starts are kept while one map is read, then let go.
-    lineStarts.clear();
+    // Each file's line starts and scopes are kept while one map is read, then let go.
+    forgetScopes();
   }
 }
 
@@ -277,13 +285,28 @@ async function readMap(scan: ScanResult, json: unknown): Promise<MapReading> {
   for (const c of known.colors) {
     const light = c.locations?.light;
     if (c.reference && light)
-      base.add(c.reference, {
-        light: { value: c.light, location: light },
-        dark:
-          c.dark && c.locations?.dark
-            ? { value: c.dark, location: c.locations.dark }
-            : { value: c.light, location: light },
-      });
+      base.add(
+        c.reference,
+        // One read with a dark of its own is one of a pair: a name given only its light doesn't stand for its dark.
+        c.dark && c.locations?.dark
+          ? {
+              light: { value: c.light, location: light, pair: true },
+              dark: { value: c.dark, location: c.locations.dark, pair: true },
+            }
+          : { light: { value: c.light, location: light }, dark: { value: c.light, location: light } },
+        c.kind === "asset",
+      );
+  }
+  // Two assets of a name, or of a path, in the app's catalogs leave either one's symbol unread, though Designlane
+  // kept one of them as the app's color.
+  if (known.colors.some((c) => c.kind === "asset")) {
+    const seen = new Set<string>();
+    for (const place of (await files()).flatMap((f) => assetPlace(f) ?? [])) {
+      for (const key of assetKeys(place)) {
+        if (seen.has(key)) base.ambiguousAsset(key);
+        seen.add(key);
+      }
+    }
   }
 
   const colorsOf = async (
@@ -547,9 +570,53 @@ const typeValue = (s: TypeStyle) =>
 /** The last name in a reference: `surface` in `Theme.surface`, `md` in `spacing.md`. */
 const nameOf = (reference: string) => namesOf(reference).at(-1) ?? reference;
 
-/** A reference's names, a bracket's string as one: `textSizes['10pt']` is `textSizes`, `10pt`. */
+/** A reference's names, a bracket's string or number as one: `textSizes['10pt']` is `textSizes`, `10pt`;
+ * `space[1]` is `space`, `1`. */
 const namesOf = (reference: string) =>
-  [...reference.matchAll(/\[\s*["']([^"']+)["']\s*\]|[A-Za-z_$][\w$-]*/g)].map((m) => m[1] ?? m[0]);
+  [...reference.matchAll(/\[\s*["']([^"']+)["']\s*\]|\[\s*(\d+(?:\.\d+)?)\s*\]|[A-Za-z_$][\w$-]*/g)].map(
+    (m) => m[1] ?? m[2] ?? m[0],
+  );
+
+/** Whether a name may be a nested key's path joined with dashes: `gray-50`, not `-x` or `--brand`. */
+const isDashedPath = (name: string) => /^[A-Za-z_$][\w$]*(?:-[\w$]+)+$/.test(name);
+
+/** The definition at the map's line of a last name that's a nested key's path joined with dashes, the way Tailwind
+ * names its colors: `gray-50` is the `50` held by `gray: { … }`, its dark one's by `grayDark: { … }`. None when the line has no such key, or the key isn't
+ * that one's. */
+function dashedKey(
+  file: string,
+  code: string,
+  line: number,
+  language: Language,
+  reference: string,
+  appearance?: "light" | "dark",
+): Definition | undefined {
+  const name = nameOf(reference);
+  const dash = name.lastIndexOf("-");
+  const [parent, key] = [name.slice(0, dash), name.slice(dash + 1)];
+  const own = definitionOnLine(code, line, language, [key], appearance);
+  // Not a type's (`type Colors = { gray: { 50: … } }`), which is no value.
+  const typed = language === "js" && own !== undefined && outsideValues(file, code, own.start);
+  const holder = own?.name === key && !typed ? keyHolding(code, own.start) : undefined;
+  // The dark one may be under the name's own dark: `grayDark: { 100: … }` for `gray-100`.
+  const holds = holder === parent || (appearance === "dark" && holder === `${parent}Dark`);
+  return holds ? own : undefined;
+}
+
+/** How a map refers to an Android style: `@style/H1`, `R.style.H1_AppBar`. */
+const ANDROID_STYLE_REFERENCE = /^(?:@style\/|R\.style\.)/;
+
+/** An Android style's resource name, as the map refers to it: `@style/H1.AppBar`, or `R.style.H1_AppBar` for the
+ * style declared on the map's line. */
+function androidStyleName(reference: string, line: string): string | undefined {
+  const linked = /^@style\/([\w.]+)$/.exec(reference)?.[1];
+  if (linked) return linked;
+  // `R.style.X` is the style's name with its dots as underscores, which can't be undone: `Widget_Title` may be
+  // either. The style declared on the line is the one it generates.
+  const generated = /^R\.style\.(\w+)$/.exec(reference)?.[1];
+  const declared = /<style\b[^>]*\bname\s*=\s*(["'])(.+?)\1/.exec(line)?.[2];
+  return generated && declared?.replace(/\./g, "_") === generated ? declared : undefined;
+}
 
 type Failure = { kind: UnconfirmedKind; why: string; at: string };
 type Read<T> = T | Failure;
@@ -571,13 +638,60 @@ async function definitionAt(
   if (!span) return { kind: "no-line", why: `the file has no line ${line}`, at };
   // An asset catalog's color is the entry opening at the line, not a name.
   if (isAssetCatalog(file)) return { file, line, code, definition: { name: nameOf(reference), ...span } };
-  const names = namesOf(reference).slice(-2).reverse();
-  const definition = definitionOnLine(code, line, language, names, appearance);
+  // An Android style is its whole resource name: `@style/H1.AppBar`, `R.style.H1_AppBar`.
+  const isStyle = language === "xml" && ANDROID_STYLE_REFERENCE.test(reference);
+  const style = isStyle ? androidStyleName(reference, code.slice(span.start, span.end)) : undefined;
+  const names = isStyle ? [style ?? ""] : namesOf(reference).slice(-2).reverse();
+  const onLine = definitionOnLine(code, line, language, names, appearance);
+  // In an object, a dashed name that isn't on the line whole is only its path's key: not any `50` for `blue-50`.
+  const whole = onLine?.name.replace(/^--/, "") === names[0];
+  const isPath = (language === "js" || language === "json") && isDashedPath(nameOf(reference));
+  const dashed =
+    isStyle || whole || !isPath ? undefined : dashedKey(file, code, line, language, reference, appearance);
+  const found = isStyle || whole || !isPath ? onLine : dashed;
+  // A style is only the one of its exact name: not `TitleLarge` for `Title`.
+  const definition = isStyle && found?.name !== style ? undefined : found;
   // JSON is only data, so its key is the name: no `primaryDisabled` for `colors.primary`.
-  const named = language !== "json" || names.includes(definition?.name ?? "");
-  if (!definition || !named)
+  const named = language !== "json" || dashed !== undefined || names.includes(definition?.name ?? "");
+  if (!definition || !named || !keyOfOwner(file, code, language, reference, definition))
     return { kind: "no-definition", why: `no ${nameOf(reference)} is defined there`, at };
   return { file, line, code, definition };
+}
+
+/** Whether a JavaScript or JSON key the reference gives in brackets (`spacing[1]`, `textSizes['10pt']`) is one of
+ * the object it names, not of an object inside another (`space = [0, { 1: 4 }]`). Any other reference is. */
+function keyOfOwner(
+  file: string,
+  code: string,
+  language: Language,
+  reference: string,
+  definition: Definition,
+): boolean {
+  const bracket = bracketKey(reference);
+  if (!bracket || (language !== "js" && language !== "json")) return true;
+  // A type's (`type Theme = { spacing: [0, 4] }`) or a regex's is no value.
+  if (language === "js" && outsideValues(file, code, definition.start)) return false;
+  // The array an element is in (`space` for `space[1]`, a whole number's index), or the key itself, exactly: not `10:`
+  // for `[1]`.
+  if (definition.name === bracket.owner)
+    return (
+      bracket.index !== undefined &&
+      code[definition.start] === "[" &&
+      namedBefore(code, definition.start) === bracket.owner
+    );
+  return definition.name === bracket.key && ownerHolding(code, definition.start) === bracket.owner;
+}
+
+/** The key a reference gives in its last brackets, and the name of what it's a key of: `1` of `spacing` in
+ * `theme.spacing[1]`, `10pt` of `textSizes` in `textSizes['10pt']`; with `index` when it's a whole number unquoted,
+ * an array's element as well as a key. */
+function bracketKey(reference: string): { key: string; owner: string; index?: number } | undefined {
+  const bracket = /\[\s*(?:(["'])([^"'\]]+)\1|(\d+(?:\.\d+)?))\s*\]$/.exec(reference);
+  if (!bracket) return undefined;
+  // An unquoted number is the number's key, as JavaScript reads it: `[1.0]` is `1`.
+  const key = bracket[2] ?? (bracket[3] === undefined ? "" : String(Number(bracket[3])));
+  const owner = nameOf(reference.slice(0, bracket.index));
+  return { key, owner, ...(bracket[3] && /^\d+$/.test(bracket[3]) && { index: Number(bracket[3]) }) };
 }
 
 /** Where a value is written: its line is the one its text starts on, which may be below the map's. */
@@ -614,12 +728,31 @@ interface ReadColor {
 class Names {
   private readonly byReference = new Map<string, ReadColor>();
   private readonly byName = new Map<string, Set<string>>();
+  /** Asset catalog colors as read from their catalogs, by the key of their name (`name:bone`) and of their path in
+   * the catalog (`path:base/bone`), with whether two of the key differ. */
+  private readonly assets = new Map<string, { read?: ReadColor; ambiguous: boolean }>();
   constructor(private readonly parent?: Names) {}
 
-  add(reference: string, read: ReadColor) {
+  /** `asset`: Designlane read it from an asset catalog, whose files say which asset it is. */
+  add(reference: string, read: ReadColor, asset = false) {
     this.byReference.set(reference, read);
     const name = nameOf(reference);
     this.byName.set(name, (this.byName.get(name) ?? new Set()).add(reference));
+    // An asset is the one its catalog's files say, whatever the reference calls it, as Designlane read it there:
+    // not a pair a map puts together, nor a color reached through it.
+    const place = asset ? assetPlace(read.light.location.file) : undefined;
+    for (const key of place ? assetKeys(place) : []) {
+      const known = this.assets.get(key);
+      if (!known) this.assets.set(key, { read, ambiguous: false });
+      else if (!known.read || !sameColor(known.read, read)) known.ambiguous = true;
+    }
+  }
+
+  /** Marks the assets of a key as more than one, which leaves its symbol unread. */
+  ambiguousAsset(key: string) {
+    const known = this.assets.get(key);
+    if (known) known.ambiguous = true;
+    else this.assets.set(key, { ambiguous: true });
   }
 
   /** Whether `name` is of a color read here, not in a theme this one's read through. */
@@ -631,6 +764,15 @@ class Names {
     // An Android resource (`@color/blue_500`) is only that resource, however it's referred to: never a constant of
     // its name in code.
     const resource = /^@color\/(\w+)$/.exec(name)?.[1];
+    // An asset's symbol is only an asset's color, never a constant of its name: Xcode's (`asset:bone`) of any
+    // folder, SwiftGen's (`asset:/Base/bone`) of the folders it names.
+    const symbol = /^asset:([\w/]+)$/.exec(name)?.[1];
+    if (symbol) {
+      const key = symbol.startsWith("/") ? `path:${symbol.slice(1)}` : `name:${symbol}`;
+      const asset = this.assets.get(key);
+      if (asset) return asset.ambiguous ? undefined : asset.read;
+      return this.parent?.get(name);
+    }
     const references = resource
       ? [`@color/${resource}`, `R.color.${resource}`]
       : this.byReference.has(name) || name.includes(".")
@@ -644,6 +786,37 @@ class Names {
     return this.parent?.get(name);
   }
 }
+
+/** An asset catalog color's name and folders in its catalog, from its file:
+ * `Colors.xcassets/ZDesign/Base/Bone.colorset/Contents.json` is `Bone` in `ZDesign/Base`. */
+function assetPlace(file: string): { name: string; folders: string[] } | undefined {
+  const path = file.split("/");
+  const catalog = path.findLastIndex((part) => part.endsWith(".xcassets"));
+  const colorset = path.at(-2);
+  if (catalog < 0 || path.at(-1) !== "Contents.json" || !colorset?.endsWith(".colorset")) return undefined;
+  return { name: colorset.slice(0, -".colorset".length), folders: path.slice(catalog + 1, -2) };
+}
+
+/** The keys an asset is found by: its symbol's name, and its symbol's whole path in its catalog. */
+const assetKeys = (place: { name: string; folders: string[] }) => [
+  `name:${memberName(place.name)}`,
+  `path:${[...place.folders.map(typeName), memberName(place.name)].join("/")}`,
+];
+
+/** The symbol Xcode and SwiftGen generate for an asset's name: its words joined, each capitalized but the first,
+ * which starts lowercase: `blue500Light` for `Blue500Light`, `brandPrimary` for `brand-primary`. */
+const memberName = (name: string) => {
+  const joined = typeName(name);
+  return joined.charAt(0).toLowerCase() + joined.slice(1);
+};
+
+/** The type SwiftGen generates for a folder's name: its words joined, each capitalized: `ZDesign`, `BrandColors`. */
+const typeName = (name: string) =>
+  name
+    .split(/[^A-Za-z0-9]+/)
+    .filter(Boolean)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join("");
 
 /** Whether two colors read are one: the same values, light and dark, written in the same places. */
 function sameColor(a: ReadColor, b: ReadColor): boolean {
@@ -703,17 +876,22 @@ async function colorAt(
       value: reached,
       ...(writtenAs.length > 1 && { writtenAs }),
       location: { ...through.location, via: [via, ...(through.location.via ?? [])] },
-      ...((at.definition.ofPair || through.pair) && { pair: true }),
+      ...((at.definition.ofPair || written.ofPair || through.pair) && { pair: true }),
     };
   }
-  const found = "colors" in written ? written.colors : written[appearance];
-  const match = found.find((f) => holdsColor(f.value, value));
-  if (match)
+  const found: FoundColor[] = "colors" in written ? written.colors : written[appearance];
+  const match = found.find((f) => holdsColor(f.value, value) || f.writtenAs?.includes(value));
+  // One with opacity calls after it is Designlane's own rounding, and each way it may be written, for a name built on
+  // it to match either.
+  const pair = !("colors" in written) || at.definition.ofPair;
+  if (match?.writtenAs)
     return {
-      value,
+      value: showColor(match.value),
+      writtenAs: match.writtenAs,
       location: locationOf(at.file, at.code, match),
-      ...((!("colors" in written) || at.definition.ofPair) && { pair: true }),
+      ...(pair && { pair: true }),
     };
+  if (match) return { value, location: locationOf(at.file, at.code, match), ...(pair && { pair: true }) };
   const there = found[0];
   return there
     ? {
@@ -731,7 +909,21 @@ async function numberAt(
 ): Promise<Read<{ location: ValueLocation }>> {
   const at = await definitionAt(texts, reference, given.at);
   if ("why" in at) return at;
-  const found = numberValue(at.code, at.definition, nameOf(reference));
+  // An array's element by its index (`space[1]` in `space = [0, 2, 4]` is 2), or a key given in brackets
+  // (`spacing[1]` in `spacing = { 1: 4 }`), which definitionAt checked is the object's.
+  const bracket = bracketKey(reference);
+  const isKey = bracket !== undefined && at.definition.name === bracket.key;
+  const element =
+    bracket?.index === undefined || isKey ? undefined : arrayElement(at.code, at.definition, bracket.index);
+  // An index into the array that gives no element (past its end, after a spread) is no number at all.
+  if (bracket && !isKey && !element)
+    return { kind: "no-number", why: "no number is written there whole", at: given.at };
+  // Either is its number whole: not one in an object it is (`[0, { size: 4 }]`, `{ 1: { size: 4 } }`).
+  const found = element
+    ? numberValue(at.code, element, undefined, false)
+    : isKey
+      ? numberValue(at.code, at.definition, undefined, false)
+      : numberValue(at.code, at.definition, nameOf(reference));
   if (found?.value === given.value) return { location: locationOf(at.file, at.code, found) };
   return {
     kind: found ? "other-value" : "no-number",
@@ -754,6 +946,44 @@ function fontOf(
   return value ?? family;
 }
 
+/** An Android module's default resources: not a qualified folder's (`values-night/`, `values-sw600dp/`), nor a build
+ * variant's (`src/debug/res/`), which apply to that variant only. */
+const DEFAULT_RESOURCES = /^(?!(?:.*\/)?src\/(?!main\/)[^/]+\/res\/)(?:.*\/)?res\/values\/[^/]+\.xml$/;
+
+/** Whether a file of `file`'s module's default resources names a resource `name`, in any tag or layout. */
+async function declaresHere(code: Code, file: string, name: string): Promise<boolean> {
+  const module = moduleOf(file);
+  const named = new RegExp(`\\bname\\s*=\\s*["']${name}["']`);
+  for (const other of await code.files())
+    if (
+      moduleOf(other) === module &&
+      DEFAULT_RESOURCES.test(other) &&
+      named.test((await code.texts(other)) ?? "")
+    )
+      return true;
+  return false;
+}
+
+/** A size declared where Designlane doesn't read its value: it's the one of its name, but no number. */
+const UNREAD_SIZE: { unread: true } = Object.freeze({ unread: true });
+
+/** A dimension given as another's name: `@dimen/actual` in `<dimen name="title">@dimen/actual</dimen>`. */
+function dimensionName(code: string, definition: Definition): { name: Found<string> } | undefined {
+  const value = code.slice(definition.start, definition.end).trim();
+  if (!/^@dimen\/\w+$/.test(value)) return undefined;
+  const start = code.indexOf(value, definition.start);
+  return { name: { value, start, end: start + value.length, kind: "identifier" } };
+}
+
+/** Whether an Android resource's definition is a dimension: `<dimen name="…">`, `<item name="…" type="dimen">`. */
+function isDimension(code: string, definition: Definition): boolean {
+  const tag = code.slice(code.lastIndexOf("<", definition.start), definition.start);
+  return /^<dimen\b/.test(tag) || /^<item\b[^>]*\btype\s*=\s*["']dimen["']/.test(tag);
+}
+
+/** An Android module's folder, from one of its files: `core/ui` for `core/ui/src/main/res/values/dimens.xml`. */
+const moduleOf = (file: string) => /^(.*?)\/?src\/[^/]+\/res\//.exec(file)?.[1];
+
 /** How many names a size is followed through: `fontScale.finePrint` to `variables.fontSizeExtraSmall` to `9`. */
 const MAX_NAMES = 3;
 
@@ -765,13 +995,42 @@ async function sizeThroughName(
   text: string,
   name: Found<string>,
   via: CodeSpan[] = [],
+  // The style's own file: an Android dimension's aliases are each looked for from its module first.
+  origin = file,
 ): Promise<{ value: number; location: ValueLocation } | Failure> {
   const through = [...via, spanOf(file, text, name)];
-  const defined = await definedOnce(code, file, name.value, (c, d) => sizeWritten(c, d, nameOf(name.value)));
+  // An Android dimension is the resource of its name in the default resources: `@dimen/text_size_large`.
+  const dimen = /^@dimen\/(\w+)$/.exec(name.value)?.[1];
+  const defined = await definedOnce(
+    code,
+    dimen ? origin : file,
+    dimen ?? name.value,
+    // An Android dimension is only a `<dimen>`, not an `<integer>` or a `<string>` of its name; one whose value isn't
+    // read still is the one, so another module's isn't taken for it.
+    (c, d) => {
+      if (!dimen) return sizeWritten(c, d, nameOf(name.value));
+      if (!isDimension(c, d)) return undefined;
+      return sizeWritten(c, d, nameOf(name.value)) ?? dimensionName(c, d) ?? UNREAD_SIZE;
+    },
+    dimen ? (other) => DEFAULT_RESOURCES.test(other) : undefined,
+  );
+  // Another module's dimension stands for one only when the style's own module declares none of its name, however
+  // it's written: one it declares but Designlane doesn't read is still its own.
+  if (
+    dimen &&
+    defined &&
+    moduleOf(defined.file) !== moduleOf(origin) &&
+    (await declaresHere(code, origin, dimen))
+  )
+    return {
+      kind: "unread-name",
+      why: `${name.value} is declared in its own module in a way Designlane doesn't read`,
+      at: "",
+    };
   const size = defined?.value;
   if (defined && size && "name" in size && through.length < MAX_NAMES)
-    return sizeThroughName(code, defined.file, defined.code, size.name, through);
-  if (!defined || !size || !("number" in size))
+    return sizeThroughName(code, defined.file, defined.code, size.name, through, origin);
+  if (!defined || !size || "unread" in size || !("number" in size))
     return { kind: "unread-name", why: `${name.value} isn't defined once in the app as a number`, at: "" };
   const { number } = size;
   return {
@@ -801,6 +1060,7 @@ async function definedOnce<T>(
   file: string,
   written: string,
   read: (code: string, definition: Definition) => T | undefined,
+  within: (file: string) => boolean = () => true,
 ): Promise<{ file: string; code: string; value: T } | undefined> {
   const [name, ...owners] = namesOf(written).reverse();
   const language = languageOf(file);
@@ -829,11 +1089,16 @@ async function definedOnce<T>(
     const found = await definedIn(imported.file);
     return found.length === 1 ? found[0] : undefined;
   }
-  const own = await definedIn(file);
+  const own = within(file) ? await definedIn(file) : [];
   if (own.length > 0) return own.length === 1 ? own[0] : undefined;
   const others: { file: string; code: string; value: T }[] = [];
   for (const other of await code.files())
-    if (other !== file && languageOf(other) === language) others.push(...(await definedIn(other)));
+    if (other !== file && languageOf(other) === language && within(other))
+      others.push(...(await definedIn(other)));
+  // One in the file's own module first: an Android module's resources over another's.
+  const module = moduleOf(file);
+  const near = module === undefined ? [] : others.filter((o) => moduleOf(o.file) === module);
+  if (near.length > 0) return near.length === 1 ? near[0] : undefined;
   return others.length === 1 ? others[0] : undefined;
 }
 
@@ -882,14 +1147,9 @@ const IN_IMPORT = "(?:(?!\\bimport\\b)[^;])";
 const IMPORT_ENDINGS = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js"];
 
 const escapedName = (name: string) => name.replace(/\$/g, "\\$");
-/** The line `at` is on, from the file's line starts, found once per file. */
+/** The line `at` is on, from the file's line starts. */
 function lineOf(code: string, at: number): number {
-  let starts = lineStarts.get(code);
-  if (!starts) {
-    starts = [0];
-    for (let i = code.indexOf("\n"); i !== -1; i = code.indexOf("\n", i + 1)) starts.push(i + 1);
-    lineStarts.set(code, starts);
-  }
+  const starts = lineStartsOf(code);
   // The last line starting at or before `at`.
   let [low, high] = [0, starts.length - 1];
   while (low < high) {
@@ -899,7 +1159,6 @@ function lineOf(code: string, at: number): number {
   }
   return low + 1;
 }
-const lineStarts = new Map<string, number[]>();
 const spanOf = (file: string, code: string, span: { start: number; end: number }): CodeSpan => ({
   file,
   line: lineOf(code, span.start),
@@ -962,8 +1221,10 @@ async function textStyleAt(
     {},
     ...parts.map(([, part]) => (isFailure(part) ? {} : part)),
   );
+  // Kept when the code bears out a part: one it writes there, or one it reads there but no edit writes.
+  const borneOut = Object.keys(locations).length > 0 || parts.some(([, part]) => part === READ_WITHOUT_PLACE);
   const [first] = failures;
-  if (Object.keys(locations).length === 0 && first) return failureAt(first, style.at);
+  if (!borneOut && first) return failureAt(first, style.at);
   return { locations, unread: parts.flatMap(([name, part]) => (isFailure(part) ? [name] : [])) };
 }
 
@@ -976,6 +1237,8 @@ type Unread = Failure & { unread?: boolean };
 /** One part of a text style: where the code there writes it, or why it isn't read there. */
 type Part = TypeLocations | Unread;
 const isFailure = (part: Part): part is Unread => "why" in part;
+/** A part the code writes there, read but with no place an edit writes: Android's `textStyle` flags. */
+const READ_WITHOUT_PLACE: TypeLocations = Object.freeze({});
 const failureAt = ({ kind, why }: Unread, at: string): Failure => ({ kind, why, at });
 type StyleAt = { file: string; line: number; code: string };
 
@@ -1058,6 +1321,8 @@ function weightPart(at: StyleAt, written: TextStyleValue, wanted: (typeof AGENT_
         why: `its weight there is ${written.weight.value}, not ${wanted}`,
         at: "",
       };
+    // Android's `textStyle` flags (`bold|italic`) are read, but an edit doesn't write them, so they have no place.
+    if (languageOf(at.file) === "xml") return READ_WITHOUT_PLACE;
     return { fontWeight: locationOf(at.file, at.code, written.weight) };
   }
   // Text given no weight is regular, so a regular style's weight needn't be written, and has no place. One given a
