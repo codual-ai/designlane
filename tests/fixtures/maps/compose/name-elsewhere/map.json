@@ -1,0 +1,6 @@
+{
+  "colors": {
+    "Primary": { "light": { "value": "#6750A4", "at": "Color.kt:6" } },
+    "Secondary": { "light": { "value": "#625B71", "at": "Color.kt:6" } }
+  }
+}

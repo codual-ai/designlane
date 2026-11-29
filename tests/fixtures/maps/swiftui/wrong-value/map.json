@@ -1,0 +1,6 @@
+{
+  "colors": {
+    "Color.accent": { "light": { "value": "#3366CC", "at": "Palette.swift:4" } },
+    "Color.warning": { "light": { "value": "#FF0000", "at": "Palette.swift:5" } }
+  }
+}

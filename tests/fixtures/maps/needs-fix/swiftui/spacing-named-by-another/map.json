@@ -1,0 +1,7 @@
+{
+  "spacing": {
+    "Spacing.small": { "value": 8, "at": "Layout.swift:4" },
+    "Spacing.large": { "value": 16, "at": "Layout.swift:5" },
+    "Insets.leading": { "value": 16, "at": "Layout.swift:9" }
+  }
+}

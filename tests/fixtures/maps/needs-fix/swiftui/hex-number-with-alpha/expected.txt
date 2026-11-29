@@ -1,0 +1,2 @@
+confirmed  colors.Palette.blue
+confirmed  colors.Palette.blueFaint

@@ -1,0 +1,6 @@
+{
+  "colors": {
+    "Palette.blue": { "light": { "value": "#3366CC", "at": "Palette.swift:14" } },
+    "Palette.blueFaint": { "light": { "value": "#3366CC33", "at": "Palette.swift:15" } }
+  }
+}

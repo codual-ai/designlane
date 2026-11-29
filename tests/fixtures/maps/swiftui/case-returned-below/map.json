@@ -1,0 +1,6 @@
+{
+  "textStyles": {
+    "TextStyle.title": { "size": 28, "weight": "bold", "at": "Fonts.swift:9" },
+    "TextStyle.body": { "size": 17, "at": "Fonts.swift:11" }
+  }
+}

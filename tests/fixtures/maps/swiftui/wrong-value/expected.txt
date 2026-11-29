@@ -1,0 +1,2 @@
+confirmed  colors.Color.accent
+refused    colors.Color.warning (other-value)

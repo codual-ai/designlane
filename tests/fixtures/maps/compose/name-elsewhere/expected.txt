@@ -1,0 +1,2 @@
+confirmed  colors.Primary
+refused    colors.Secondary (no-definition)

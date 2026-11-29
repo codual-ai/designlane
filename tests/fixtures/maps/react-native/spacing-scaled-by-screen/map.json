@@ -1,0 +1,6 @@
+{
+  "spacing": {
+    "ph": { "value": 10, "at": "metrics.ts:6" },
+    "pv": { "value": 12, "at": "metrics.ts:7" }
+  }
+}

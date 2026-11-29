@@ -1,0 +1,4 @@
+confirmed  colors.theme['c-app-background']
+confirmed  colors.theme['c-primary']
+confirmed  textStyles.fontSize[1200]
+confirmed  textStyles.fontSize[100]

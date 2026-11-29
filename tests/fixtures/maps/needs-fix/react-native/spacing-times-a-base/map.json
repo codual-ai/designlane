@@ -1,0 +1,7 @@
+{
+  "spacing": {
+    "space.xs": { "value": 4, "at": "spacing.ts:4" },
+    "space.sm": { "value": 8, "at": "spacing.ts:5" },
+    "space.md": { "value": 16, "at": "spacing.ts:6" }
+  }
+}

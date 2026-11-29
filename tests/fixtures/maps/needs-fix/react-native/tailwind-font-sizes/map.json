@@ -1,0 +1,7 @@
+{
+  "textStyles": {
+    "text-xs": { "size": 12, "at": "tailwind.config.js:4" },
+    "text-md": { "size": 15, "at": "tailwind.config.js:5" },
+    "text-2xl": { "size": 21, "at": "tailwind.config.js:6" }
+  }
+}

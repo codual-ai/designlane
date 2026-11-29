@@ -1,0 +1,3 @@
+confirmed  colors.purple.50
+confirmed  colors.purple.100
+confirmed  colors.purple.500

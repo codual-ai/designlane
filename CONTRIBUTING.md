@@ -52,6 +52,24 @@ for a case of an issue, puts `Fixes #<number>` in the pull request so the issue 
 reads right goes straight into `tests/fixtures/patterns/<framework>/`, so it stays right. After a change that improves
 what Designlane reads, `pnpm pattern --all` rewrites the passing cases' `expected.txt`, and the diff shows what changed.
 
+## Add a map case
+
+Coding agents map an app's design system, and Designlane checks each entry where the map says it's written, keeping
+only what the code bears out. A map case shows Designlane a token it refuses, or keeps it from confirming a wrong one:
+
+1. Make a folder, `tests/fixtures/maps/needs-fix/<framework>/<what-it-shows>/`, with a few lines of code that write
+   the token. A React Native case needs a file that imports from `react-native`; a SwiftUI case, `import SwiftUI`;
+   a Compose case, `import androidx.compose.runtime.Composable`.
+2. Add `map.json`: the entries an agent would write for it, in the shape `designlane prompt` asks for, without
+   `version`.
+3. Run `pnpm pattern <the folder>`. It writes `expected.txt`: `confirmed` or `refused` for each entry today, with
+   why it's refused, and the parts of a text style it can't read.
+4. Change what's wrong in `expected.txt` (a real token Designlane refuses is `confirmed`), and open a pull request.
+
+The cases in `tests/fixtures/maps/<framework>/` keep each rule honest both ways: a change that refuses a real token,
+or confirms a wrong one, fails them. A wrong confirmation is worse than a wrong refusal, so a rule that reads more
+needs a case it must still refuse.
+
 ## Where things are
 
 | Folder | What it does |
@@ -87,8 +105,9 @@ Common fixes:
   kind it is, and a test of a screen using it.
 - **A token it misses or reads wrong**: the framework's reader in `src/frameworks`, with a test in that framework's
   test file.
-- **A coding agent's map entry it refuses wrongly**: `src/scan/map-values.ts` and `src/scan/agent-map.ts`, with a test
-  in `tests/unit/agent-map.test.ts`. A wrong confirmation is worse than a wrong refusal, so test both.
+- **A coding agent's map entry it refuses wrongly**: `src/scan/map-values.ts` and `src/scan/agent-map.ts`. Move its
+  case out of `tests/fixtures/maps/needs-fix/`, add a case it must still refuse, and a test in
+  `tests/unit/agent-map.test.ts` for anything a case can't show.
 
 ## Code style
 

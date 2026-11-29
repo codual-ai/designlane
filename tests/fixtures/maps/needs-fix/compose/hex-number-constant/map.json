@@ -1,0 +1,6 @@
+{
+  "colors": {
+    "Brand.SHADE_50": { "light": { "value": "#ECFDF4", "at": "Brand.kt:6" } },
+    "Brand.SHADE_900": { "light": { "value": "#0B3D27", "at": "Brand.kt:7" } }
+  }
+}

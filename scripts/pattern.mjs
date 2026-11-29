@@ -1,4 +1,5 @@
-// pnpm pattern <case folder>: writes the case's expected.txt from what designlane doctor prints for it today.
+// pnpm pattern <case folder>: writes the case's expected.txt from what Designlane says of it today: what
+// designlane doctor prints for a pattern case, and which map entries it confirms for a map case.
 // pnpm pattern --all: rewrites every passing case's, after a change that improves what Designlane reads.
 // pnpm pattern --issue <number>: makes a needs-fix case of an issue filed with the "reads wrong" form.
 import { spawnSync } from "node:child_process";
@@ -9,6 +10,12 @@ import path from "node:path";
 const ISSUES = "https://api.github.com/repos/codual-ai/designlane/issues";
 const USAGE = "usage: pnpm pattern <case folder> | --all | --issue <number>";
 
+/** Each kind of case: its folder, and the tests that check it. */
+const KINDS = [
+  { folder: path.resolve("tests", "fixtures", "patterns"), tests: "tests/unit/patterns.test.ts" },
+  { folder: path.resolve("tests", "fixtures", "maps"), tests: "tests/unit/map-cases.test.ts" },
+];
+
 const [target, issueNumber] = process.argv.slice(2);
 if (!target) fail(USAGE);
 if (target === "--issue") await caseOfIssue(issueNumber);
@@ -17,7 +24,11 @@ else writeExpected(target);
 /** Writes one case's expected.txt, or every passing case's. */
 function writeExpected(target) {
   const write = target === "--all" ? "all" : path.resolve(target);
-  const status = runPatternTests({ DESIGNLANE_PATTERN_WRITE: write });
+  const kinds = write === "all" ? KINDS : KINDS.filter((kind) => isInside(write, kind.folder));
+  if (kinds.length === 0)
+    fail(`${target} isn't a case folder: cases are in tests/fixtures/patterns and tests/fixtures/maps.`);
+  let status = 0;
+  for (const kind of kinds) status ||= runTests(kind.tests, { DESIGNLANE_PATTERN_WRITE: write });
   if (status === 0)
     console.log(
       write === "all"
@@ -38,7 +49,7 @@ async function caseOfIssue(number) {
   const dir = mkdtempSync(path.join(tmpdir(), "designlane-issue-"));
   const saved = path.join(dir, "issue.json");
   writeFileSync(saved, JSON.stringify({ number: issue.number, body: issue.body ?? "" }));
-  const status = runPatternTests({ DESIGNLANE_PATTERN_ISSUE: saved }, "makes a case of an issue");
+  const status = runTests(KINDS[0].tests, { DESIGNLANE_PATTERN_ISSUE: saved }, "makes a case of an issue");
   rmSync(dir, { recursive: true, force: true });
   if (status === 0) {
     const folder = ["swiftui", "compose", "react-native"]
@@ -51,10 +62,18 @@ async function caseOfIssue(number) {
   process.exit(status);
 }
 
-/** Runs the pattern tests, or only those named, with what they're asked to write. */
-function runPatternTests(env, only) {
+/** Whether a folder is inside another: Windows ignores case in paths. */
+function isInside(folder, parent) {
+  const [inner, outer] =
+    process.platform === "win32" ? [folder.toLowerCase(), parent.toLowerCase()] : [folder, parent];
+  const relative = path.relative(outer, inner);
+  return relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative);
+}
+
+/** Runs one kind of case's tests, or only those named, with what they're asked to write. */
+function runTests(tests, env, only) {
   const vitest = path.join("node_modules", "vitest", "vitest.mjs");
-  const args = [vitest, "run", "tests/unit/patterns.test.ts", ...(only ? ["-t", only] : [])];
+  const args = [vitest, "run", tests, ...(only ? ["-t", only] : [])];
   const result = spawnSync(process.execPath, args, { stdio: "inherit", env: { ...process.env, ...env } });
   return result.status ?? 1;
 }

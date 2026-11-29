@@ -1,0 +1,5 @@
+{
+  "radii": {
+    "R.style.CardShape": { "value": 12, "at": "res/values/styles.xml:3" }
+  }
+}

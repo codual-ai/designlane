@@ -1,0 +1,3 @@
+confirmed  textStyles.text-xs
+confirmed  textStyles.text-md
+confirmed  textStyles.text-2xl

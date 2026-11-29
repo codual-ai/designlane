@@ -1,0 +1,6 @@
+{
+  "colors": {
+    "Green": { "light": { "value": "#BADB94", "at": "Colors.kt:6" } },
+    "Blue": { "light": { "value": "#3366CC", "at": "Colors.kt:9" } }
+  }
+}

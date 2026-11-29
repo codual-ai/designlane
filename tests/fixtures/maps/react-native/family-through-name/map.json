@@ -1,0 +1,6 @@
+{
+  "textStyles": {
+    "textStyles.title": { "family": "Lato-Bold", "size": 24, "at": "typography.ts:7" },
+    "textStyles.body": { "family": "Lato-Regular", "size": 16, "at": "typography.ts:8" }
+  }
+}

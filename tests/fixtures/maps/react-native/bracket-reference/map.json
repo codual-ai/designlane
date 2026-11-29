@@ -1,0 +1,10 @@
+{
+  "colors": {
+    "theme['c-app-background']": { "light": { "value": "#F5F5F5", "at": "state.ts:2" } },
+    "theme['c-primary']": { "light": { "value": "#4CAF50", "at": "state.ts:3" } }
+  },
+  "textStyles": {
+    "fontSize[1200]": { "size": 66, "at": "state.ts:7" },
+    "fontSize[100]": { "size": 16, "at": "state.ts:8" }
+  }
+}

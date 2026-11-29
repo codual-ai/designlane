@@ -1,0 +1,7 @@
+{
+  "colors": {
+    "purple.50": { "light": { "value": "#F2E3FF", "at": "theme.ts:2" } },
+    "purple.100": { "light": { "value": "#D3B2FF", "at": "theme.ts:3" } },
+    "purple.500": { "light": { "value": "#7B2CFF", "at": "theme.ts:4" } }
+  }
+}

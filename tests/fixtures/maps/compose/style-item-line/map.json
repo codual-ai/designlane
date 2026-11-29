@@ -1,0 +1,5 @@
+{
+  "textStyles": {
+    "R.style.TextHeadline": { "size": 24, "weight": "bold", "at": "res/values/styles.xml:4" }
+  }
+}
