@@ -50,4 +50,4 @@ body:
     id: version
     attributes:
       label: Designlane version
-      placeholder: "0.6.0"
+      placeholder: "0.7.0"
