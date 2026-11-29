@@ -17,7 +17,9 @@ Designlane checks every entry against the code at the place you give, and keeps 
 - Colors are \`#rrggbb\`, or \`#rrggbbaa\` when not fully opaque. Sizes are numbers, in points (dp on Android).
 - \`dark\` is only for a color the code gives a dark value; \`themes\` only for named themes beside the default one. Any section can be \`{}\`.
 - If ${AGENT_FILE} already exists, it was right for the code as it was: keep each entry unless the code now says otherwise, add what the code newly defines, and drop what it no longer has.
-- If ${AGENT_CHECK_FILE} exists, it lists each entry Designlane couldn't confirm, with where and why: fix those entries, or drop the ones the code doesn't name.
+- If ${AGENT_CHECK_FILE} exists, Designlane checked the map against the code:
+  - \`unconfirmed\` lists each entry it couldn't confirm, with where and why. Fix each one: give the line where that name is defined, and the value the code gives it there. Drop an entry only when the code doesn't declare it.
+  - \`unlisted\` lists tokens Designlane read that the map leaves out, with where. Add each one that the rules above make a token, and leave out the rest.
 - Write exactly this JSON and nothing else:
 {
   "version": 1,

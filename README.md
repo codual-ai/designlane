@@ -147,10 +147,10 @@ built on (`...base`, `base.copy(…)`) is left out, not taken from the map. A co
 taking the parameters the map lists. The tokens it keeps are the app's design system, with where each is written, so
 `designlane edit` and the Figma plugin change the right line.
 
-What's left out is summed up by reason, and `designlane/agent-check.json` lists every entry with where and why. Run the
-agent again and it fixes its map from that file. With the GitHub Action, the map is checked again on every push, and
-an entry the code has moved on from is listed in the run's summary. Any agent works: `designlane prompt` prints plain
-instructions.
+What's left out is summed up by reason, and `designlane/agent-check.json` lists every entry with where and why, and each
+token Designlane read that the map leaves out. Run the agent again and it fixes its map from that file. With the GitHub
+Action, the map is checked again on every push, and an entry the code has moved on from is listed in the run's summary.
+Any agent works: `designlane prompt` prints plain instructions.
 
 ## Change a token in the code
 

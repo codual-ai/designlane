@@ -412,8 +412,12 @@ describe("designlane --from-agent with a map", () => {
     );
     // The most common reason first.
     expect(error.filter((l) => l.startsWith("  ")).map((l) => l.trim()[0])).toEqual(["2", "1"]);
-    expect(error.at(-1)).toMatch(
+    expect(error.at(-2)).toMatch(
       /^designlane: every entry left out, with where and why: .*designlane[\\/]agent-check\.json$/,
+    );
+    // The one token of the theme the map gives no entry for.
+    expect(error.at(-1)).toMatch(
+      /^designlane: 1 token Designlane read isn't in the map, for the agent to look at: .*agent-check\.json$/,
     );
     const check = JSON.parse(await readFile(`${root}/designlane/agent-check.json`, "utf8"));
     expect(check.confirmed).toBe(1);
@@ -444,10 +448,9 @@ describe("designlane --from-agent with a map", () => {
       "Theme.surface": { light: { value: "#ffffff", at: "App/Theme.swift:3" } },
     });
     expect(error.filter((l) => l.includes("left out"))).toEqual([]);
-    expect(JSON.parse(await readFile(`${root}/designlane/agent-check.json`, "utf8"))).toEqual({
-      confirmed: 1,
-      unconfirmed: [],
-    });
+    const check = JSON.parse(await readFile(`${root}/designlane/agent-check.json`, "utf8"));
+    expect(check).toMatchObject({ confirmed: 1, unconfirmed: [] });
+    expect(check.unlisted.map((u: { reference: string }) => u.reference)).not.toContain("Theme.surface");
   });
 
   it("lists every kind of reason with words of its own", async () => {
@@ -1684,5 +1687,194 @@ describe("agent map: many entries in one file", () => {
     const { reading } = await read(APPS.swift.files(lines), { colors });
     expect(performance.now() - started).toBeLessThan(8000);
     expect(reading.confirmed).toBe(count);
+  });
+});
+
+describe("agent map: tokens Designlane read that the map leaves out", () => {
+  it("lists each named one the map gives neither by its reference nor at its place, with where", async () => {
+    const { reading } = await read(
+      {
+        "App/Theme.swift": [
+          "import SwiftUI",
+          "extension Color {",
+          "  static let brand = Color(hex: 0x3366CC)",
+          "  static let surface = Color(hex: 0xFFFFFF)",
+          "  static let muted = Color(hex: 0x999999)",
+          "}",
+          'struct S: View { var body: some View { Text("a").foregroundColor(.brand).background(.surface).tint(.muted) } }',
+        ].join("\n"),
+      },
+      {
+        colors: {
+          // By its reference, and at its place under another name.
+          "Color.brand": { light: { value: "#3366cc", at: "App/Theme.swift:3" } },
+          "Theme.surface": { light: { value: "#ffffff", at: "App/Theme.swift:4" } },
+        },
+      },
+    );
+    expect(reading.unlisted).toEqual([
+      { kind: "color", reference: "Color.muted", at: "App/Theme.swift:5", value: "#999999" },
+    ]);
+  });
+});
+
+describe("agent map: unlisted tokens on a shared line, or in a theme", () => {
+  it("lists each of a line's tokens the map doesn't give, and another theme's", async () => {
+    const { reading } = await read(
+      {
+        "App/Theme.swift": [
+          "import SwiftUI",
+          "extension Color { static let brand = Color(hex: 0x3366CC); static let muted = Color(hex: 0x999999) }",
+          'struct S: View { var body: some View { Text("a").foregroundColor(.brand).tint(.muted) } }',
+        ].join("\n"),
+      },
+      { colors: { "Color.brand": { light: { value: "#3366cc", at: "App/Theme.swift:2" } } } },
+    );
+    expect(reading.unlisted.map((u) => u.reference)).toEqual(["Color.muted"]);
+  });
+
+  it("lists another theme's colors the map doesn't give, by the theme's name", async () => {
+    const set = (name: string, scheme: string, tint: string) =>
+      [
+        `public struct ${name}: ColorSet {`,
+        `  public var scheme: ColorScheme = .${scheme}`,
+        `  public var tintColor: Color = ${tint}`,
+        "  public init() {}",
+        "}",
+      ].join("\n");
+    const { reading } = await read(
+      {
+        "App/ColorSet.swift": [
+          "import SwiftUI",
+          "public protocol ColorSet {",
+          "  var scheme: ColorScheme { get }",
+          "  var tintColor: Color { get set }",
+          "}",
+          set("OceanDark", "dark", ".init(hex: 0x101523)"),
+          set("OceanLight", "light", ".init(hex: 0xBB3BE2)"),
+          set("DesertDark", "dark", ".init(hex: 0x433744)"),
+          set("DesertLight", "light", ".init(hex: 0xDF915E)"),
+          'struct S: View { var body: some View { Text("a") } }',
+        ].join("\n"),
+      },
+      { colors: { "ColorSet.tintColor": { light: { value: "#bb3be2", at: "App/ColorSet.swift:13" } } } },
+    );
+    expect(reading.unlisted.map((u) => u.reference)).toContain("Desert: ColorSet.tintColor");
+    expect(reading.unlisted.map((u) => u.reference)).not.toContain("ColorSet.tintColor");
+  });
+
+  it("lists a color written as another's name at its own line", async () => {
+    const lines = [
+      "const palette = { blue: '#3366cc' };",
+      "export const colors = {",
+      "  link: palette.blue,",
+      "};",
+    ];
+    const { reading } = await read(APPS.js.files(lines), { colors: {} });
+    expect(reading.unlisted.find((u) => u.reference === "colors.link")?.at).toBe("src/theme.ts:4");
+  });
+
+  it("doesn't list a style the map gives at its first line, above its parts", async () => {
+    const lines = [
+      "export const typography = {",
+      "  body: {",
+      "    fontSize: 16,",
+      "    fontFamily: 'Inter',",
+      "  },",
+      "};",
+    ];
+    const { reading } = await read(APPS.js.files(lines), {
+      textStyles: { body: { family: "Inter", size: 16, at: "src/theme.ts:3" } },
+    });
+    expect(reading.unlisted.map((u) => u.reference)).not.toContain("typography.body");
+  });
+
+  it("lists another style of the same last name, and a style at where it writes its size's name", async () => {
+    const lines = [
+      "const size = 16;",
+      "export const typography = {",
+      "  body: { fontSize: size, fontFamily: 'Inter' },",
+      "};",
+      "export const compact = {",
+      "  body: { fontSize: 12, fontFamily: 'Inter' },",
+      "};",
+    ];
+    const { reading } = await read(APPS.js.files(lines), {
+      textStyles: { "typography.body": { family: "Inter", size: 16, at: "src/theme.ts:4" } },
+    });
+    expect(reading.unlisted.filter((u) => u.kind === "textStyle").map((u) => [u.reference, u.at])).toEqual([
+      ["compact.body", "src/theme.ts:7"],
+    ]);
+    const unread = await read(APPS.js.files(lines), { textStyles: {} });
+    expect(unread.reading.unlisted.find((u) => u.reference === "typography.body")?.at).toBe("src/theme.ts:4");
+  });
+
+  it("doesn't list a color the map gives at its declaration, though another's name reaches it", async () => {
+    const lines = [
+      "const palette = {",
+      "  blue: '#3366cc',",
+      "};",
+      "export const colors = { link: palette.blue };",
+    ];
+    const { reading } = await read(APPS.js.files(lines), {
+      colors: { blue: { light: { value: "#3366cc", at: "src/theme.ts:3" } } },
+    });
+    expect(reading.unlisted.map((u) => u.reference)).not.toContain("palette.blue");
+  });
+
+  it("doesn't list a style the map gives by its bracketed name", async () => {
+    const lines = ["export const typography = {", "  'body-large': {", "    fontSize: 18,", "  },", "};"];
+    const { reading } = await read(APPS.js.files(lines), {
+      textStyles: { "body-large": { size: 18, at: "src/theme.ts:3" } },
+    });
+    expect(reading.unlisted.filter((u) => u.kind === "textStyle")).toEqual([]);
+    const quoted = await read(APPS.js.files(lines), {
+      textStyles: { "typography['body-large']": { size: 18, at: "src/theme.ts:3" } },
+    });
+    expect(quoted.reading.unlisted.filter((u) => u.kind === "textStyle")).toEqual([]);
+  });
+
+  it("doesn't list a color the map gives by another spelling of its name", async () => {
+    const lines = ["export const colors = { 'brand: blue': '#3366cc', 'brand-red': '#cc3333' };"];
+    const { reading } = await read(APPS.js.files(lines), {
+      colors: { "colors['brand: blue']": { light: { value: "#3366cc", at: "src/theme.ts:2" } } },
+    });
+    expect(reading.unlisted.map((u) => u.value)).toEqual(["#cc3333"]);
+  });
+
+  it("tells a name with a dot from a path", async () => {
+    const lines = [
+      "export const typography = {",
+      "  'body.large': { fontSize: 18 },",
+      "  body: { large: { fontSize: 20 } },",
+      "};",
+    ];
+    const { reading } = await read(APPS.js.files(lines), {
+      textStyles: { "typography['body.large']": { size: 18, at: "src/theme.ts:3" } },
+    });
+    expect(reading.unlisted.filter((u) => u.kind === "textStyle").map((u) => u.value)).toEqual(["20"]);
+  });
+
+  it("gives a style's value without the parts it inherits", async () => {
+    const lines = ["export const typography = {", "  body: { fontSize: 16 },", "};"];
+    const { reading } = await read(APPS.js.files(lines), { textStyles: {} });
+    expect(reading.unlisted.find((u) => u.reference === "typography.body")?.value).toBe("16");
+  });
+
+  it("doesn't list a theme's dark the map gives", async () => {
+    const { reading } = await read(
+      { "App/Theme.swift": SWIFT_THEME },
+      {
+        themes: {
+          Night: {
+            "Theme.surface": {
+              light: { value: "#ffffff", at: "App/Theme.swift:3" },
+              dark: { value: "#121212", at: "App/Theme.swift:4" },
+            },
+          },
+        },
+      },
+    );
+    expect(reading.unlisted.map((u) => u.reference)).not.toContain("Theme.surfaceDark");
   });
 });

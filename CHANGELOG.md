@@ -13,6 +13,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `designlane/agent-check.json` also lists each token Designlane's own readers found that the agent's map leaves out
+  (`unlisted`), with where, and `designlane prompt` asks the agent to add the ones that are tokens. It asks the agent to
+  fix an entry Designlane couldn't confirm by giving the line its name is defined on, and to drop one only when the
+  code doesn't declare it.
 - Checking an agent's map leaves out an entry that isn't in the map's shape (a theme's color with only a dark value)
   and says why, in `designlane/agent-check.json` too, rather than refusing the whole map.
 - Checking an agent's map gives each value the line its text starts on, which may be below the line the map gives.

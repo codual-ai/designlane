@@ -110,10 +110,14 @@ async function map(
         const check = path.join(path.dirname(path.resolve(agentFile)), CHECK_FILE);
         await writeFile(
           check,
-          `${JSON.stringify({ confirmed: reading.confirmed, unconfirmed: reading.unconfirmed }, null, 2)}\n`,
+          `${JSON.stringify({ confirmed: reading.confirmed, unconfirmed: reading.unconfirmed, unlisted: reading.unlisted }, null, 2)}\n`,
         );
         if (reading.unconfirmed.length > 0)
           error(`designlane: every entry left out, with where and why: ${shown(check)}`);
+        if (reading.unlisted.length > 0)
+          error(
+            `designlane: ${plural(reading.unlisted.length, "token")} Designlane read ${reading.unlisted.length === 1 ? "isn't" : "aren't"} in the map, for the agent to look at: ${shown(check)}`,
+          );
       }
     } else {
       const merge = await usage(() => mergeAgentTokens(scan, json));
