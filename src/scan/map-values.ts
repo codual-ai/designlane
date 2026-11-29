@@ -653,14 +653,21 @@ export interface TextStyleValue {
   weighted?: boolean;
   /** A size label is written, with a value Designlane doesn't read: `fontSize: 30 * MULTIPLIER`. */
   sized?: boolean;
-  /** The style is built on another, which may give what it doesn't write itself: `...base`, `base.copy(…)`,
-   * `base.with(…)`. */
-  builtOn?: boolean;
+  /** The definition writes only part of the style, and what it doesn't write may be given elsewhere: it's built on
+   * another style (`...base`, `base.copy(…)`), it's a size alone (`case .title1: return 28`), or it calls the app's
+   * own font helper (`.manRopeFont(size: 14)`). */
+  partial?: boolean;
 }
 
 /** What a style is built on: a spread (`...fontFamilyScale.regular`), or a copy of another (`bodyMedium.copy(`,
  * `body.with(`). */
 const BUILT_ON = /\.\.\.\s*[A-Za-z_$]|[\w$)]\.(?:copy|with|merge)\(/;
+/** A Swift call to the app's own font helper, which may set what its arguments don't: `.manRopeFont(size: 14)`,
+ * `StyleGuideFont.inter(size: 34)`, `StyleGuide.Font.inter(…)`, `fonts.inter(…)`; not the platform's
+ * (`.system(size: 17)`, `.custom("Inter", size: 17)`), nor a platform style's modifiers (`Font.title.weight(.bold)`,
+ * `.body.lowercaseSmallCaps()`). */
+const FONT_HELPER =
+  /^(?!(?:(?:SwiftUI\.)?Font)?\.(?:largeTitle|title|title2|title3|headline|subheadline|body|callout|footnote|caption|caption2)\b)(?:(?:[A-Za-z_]\w*)?\.)+(?!(?:system|custom|systemFont|boldSystemFont|italicSystemFont|monospacedSystemFont|monospacedDigitSystemFont|preferredFont|weight|bold|italic|width|leading|smallCaps|lowercaseSmallCaps|uppercaseSmallCaps|monospaced|monospacedDigit)\()[a-z]\w*\(/;
 
 /** SwiftUI's weight modifiers, and a font name's weight: `Inter-Bold`, `Inter_18pt-SemiBold`. */
 const WEIGHT_MODIFIER = /\.(?:bold|fontWeight)\(\s*\)|\.bold\(\s*\)/;
@@ -678,7 +685,8 @@ export function textStyleValue(file: string, code: string, span: Span): TextStyl
   const language = languageOf(file);
   const out: TextStyleValue = {};
   const whole = numberValue(code, span, undefined, false);
-  if (whole) return { size: whole };
+  // A size alone, its family and weight given elsewhere.
+  if (whole) return { size: whole, partial: true };
   const sizes = labelled(code, span, SIZE);
   for (const s of sizes) {
     const size = numberValue(code, s);
@@ -716,7 +724,8 @@ export function textStyleValue(file: string, code: string, span: Span): TextStyl
       }
     }
   if (!out.size && !out.sizeName && sizes.length > 0) out.sized = true;
-  if (BUILT_ON.test(code.slice(span.start, span.end))) out.builtOn = true;
+  const value = code.slice(span.start, span.end);
+  if (BUILT_ON.test(value) || (language === "swift" && FONT_HELPER.test(value))) out.partial = true;
   // A weight given but not read for an edit (`if (bold) FontWeight.Bold else …`, `.bold()`, `Inter-Bold`) is no
   // regular one.
   if (!out.weight)

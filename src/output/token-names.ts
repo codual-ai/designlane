@@ -111,8 +111,12 @@ export const WEIGHT_NUMBERS: Record<string, number> = {
 };
 
 /** A style the code names: a platform text style (`headline`) or the app's own helper (`Font.brand`), not one
- * written in place. */
-export const isNamedStyle = (style: TypeStyle) => style.kind === "app" || style.kind === "text-style";
+ * written in place, nor a platform style changed where it's used (`headline bold`), which is a one-off of it. */
+export const isNamedStyle = (style: TypeStyle) =>
+  style.kind === "app" || (style.kind === "text-style" && PLATFORM_STYLE_NAME.test(style.name));
+
+/** A platform text style's own name: `body`, `title2`, `largeTitle`. */
+const PLATFORM_STYLE_NAME = /^[A-Za-z]+\d?$/;
 
 /** A text style's key: the app's own name (`brandCaption`, `headline`), or a description made into one
  * (`System 15 semibold` is `system-15-semibold`; `System, computed size semibold` is `system-semibold`). */

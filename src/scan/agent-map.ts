@@ -94,6 +94,63 @@ export const AgentMapSchema = z.object({
 });
 export type AgentMap = z.infer<typeof AgentMapSchema>;
 
+/** Each section's entry schema, by the section's name. */
+const ENTRY_SCHEMAS = {
+  colors: ColorSchema,
+  textStyles: TextStyleSchema,
+  spacing: NumberSchema,
+  radii: NumberSchema,
+  components: ComponentSchema,
+} as const;
+
+/** `json` with each entry its section's schema refuses taken out, and each of those as left out, with why: one
+ * malformed entry (a theme's color with only a dark value) costs that entry, not the whole map. */
+function entriesInShape(json: unknown): { json: unknown; invalid: Unconfirmed[]; gives: Set<string> } {
+  if (typeof json !== "object" || json === null) return { json, invalid: [], gives: new Set() };
+  // The sections the map gives entries in, as written: one whose every entry is malformed still leads its kind.
+  const gives = new Set(
+    Object.entries(json).flatMap(([section, entries]) =>
+      typeof entries === "object" && entries !== null && Object.keys(entries).length > 0 ? [section] : [],
+    ),
+  );
+  const invalid: Unconfirmed[] = [];
+  const kept = (entries: unknown, schema: z.ZodType, label: (reference: string) => string) => {
+    // A section that isn't a record of entries (`colors: [{}]`) is left for the map's schema to refuse.
+    if (typeof entries !== "object" || entries === null || Array.isArray(entries)) return entries;
+    const valid: [string, unknown][] = [];
+    for (const [reference, entry] of Object.entries(entries)) {
+      const checked = schema.safeParse(entry);
+      if (checked.success) valid.push([reference, entry]);
+      else {
+        const why = `it isn't in the map's shape: ${z.prettifyError(checked.error).replace(/\s+/g, " ")}`;
+        invalid.push({ reference: label(reference), at: placeIn(entry), kind: "invalid-entry", why });
+      }
+    }
+    return Object.fromEntries(valid);
+  };
+  const map: Record<string, unknown> = { ...json };
+  for (const [section, schema] of Object.entries(ENTRY_SCHEMAS))
+    if (section in map) map[section] = kept(map[section], schema, (r) => r);
+  if (typeof map.themes === "object" && map.themes !== null && !Array.isArray(map.themes))
+    map.themes = Object.fromEntries(
+      Object.entries(map.themes).map(([theme, colors]) => [
+        theme,
+        kept(colors, ColorSchema, (r) => `${theme}: ${r}`),
+      ]),
+    );
+  return { json: map, invalid, gives };
+}
+
+/** The first place an entry gives, its own or its light or dark value's: `""` when it gives none. */
+function placeIn(entry: unknown): string {
+  const at = (value: unknown) =>
+    typeof value === "object" && value !== null && "at" in value && typeof value.at === "string"
+      ? value.at
+      : undefined;
+  const values = typeof entry === "object" && entry !== null ? Object.values(entry) : [];
+  return at(entry) ?? values.map(at).find(Boolean) ?? "";
+}
+
 /** Whether `json` is a map, version 1 or later, rather than the first, unversioned agent file. */
 export const isMap = (json: unknown): boolean =>
   typeof json === "object" && json !== null && "version" in json;
@@ -111,6 +168,7 @@ export const UNCONFIRMED_KINDS = {
   "unread-file": "Designlane doesn't read this kind of file",
   "no-line": "the file has no such line",
   "no-definition": "nothing of that name is defined at the line",
+  "invalid-entry": "the entry isn't in the map's shape",
   "invalid-value": "the map's value isn't a color",
   "other-value": "the code there gives another value",
   "no-color": "no color is written there whole",
@@ -158,7 +216,18 @@ interface Code {
  * text styles, spacing and corner radii, each one the code bears out where the map says it's written. A kind the map
  * gives none of is left as Designlane read it. */
 export async function applyMap(scan: ScanResult, json: unknown): Promise<MapReading> {
-  const parsed = AgentMapSchema.safeParse(json);
+  try {
+    return await readMap(scan, json);
+  } finally {
+    // Each file's line starts are kept while one map is read, then let go.
+    lineStarts.clear();
+  }
+}
+
+async function readMap(scan: ScanResult, json: unknown): Promise<MapReading> {
+  // An entry not in the map's shape is left out, and says why; the rest of the map is still checked.
+  const { json: inShape, invalid, gives } = entriesInShape(json);
+  const parsed = AgentMapSchema.safeParse(inShape);
   if (!parsed.success)
     throw new Error(`the agent's map isn't in the expected shape: ${z.prettifyError(parsed.error)}`);
   const map = parsed.data;
@@ -185,7 +254,7 @@ export async function applyMap(scan: ScanResult, json: unknown): Promise<MapRead
     return listed;
   };
   const code: Code = { texts, files };
-  const unconfirmed: Unconfirmed[] = [];
+  const unconfirmed: Unconfirmed[] = [...invalid];
   let confirmed = 0;
   const known = framework.tokens;
   const usesOf = (reference: string, from: { reference?: string; uses: number }[]) =>
@@ -285,13 +354,18 @@ export async function applyMap(scan: ScanResult, json: unknown): Promise<MapRead
       unconfirmed.push({ reference, at: style.at, kind: read.kind, why: read.why });
       continue;
     }
+    // Only what the code bears out: a part Designlane couldn't read there is left out, not taken from the map.
+    const proven = (part: StylePart) => !read.unread.includes(part);
+    const family = style.family && proven("family") ? style.family : undefined;
+    const weight = style.weight && proven("weight") ? style.weight : undefined;
+    const inherits = [...(family ? [] : ["family" as const]), ...(weight ? [] : ["weight" as const])];
     typeStyles.push({
       name: nameOf(reference),
       kind: "app",
-      family: style.family && PLATFORM_FONT.test(style.family) ? "System" : (style.family ?? ""),
-      ...(style.size !== undefined && { size: style.size }),
-      weight: style.weight ?? "regular",
-      ...(style.weight === undefined && { inherits: ["weight" as const] }),
+      family: family && PLATFORM_FONT.test(family) ? "System" : (family ?? ""),
+      ...(style.size !== undefined && proven("size") && { size: style.size }),
+      weight: weight ?? "regular",
+      ...(inherits.length > 0 && { inherits }),
       reference,
       uses: usesOf(reference, known.typeStyles),
       locations: read.locations,
@@ -328,19 +402,17 @@ export async function applyMap(scan: ScanResult, json: unknown): Promise<MapRead
   // without a name, which the map doesn't list, stay for drift.
   const tokens: DesignTokens = {
     ...known,
-    colors:
-      Object.keys(map.colors).length > 0
-        ? [...colors, ...known.colors.filter((c) => c.kind === "inline")]
-        : known.colors,
-    ...(Object.keys(map.themes).length > 0 && { themes }),
-    typeStyles:
-      Object.keys(map.textStyles).length > 0
-        ? [...typeStyles, ...known.typeStyles.filter((s) => s.kind !== "app")]
-        : known.typeStyles,
+    colors: gives.has("colors")
+      ? [...colors, ...known.colors.filter((c) => c.kind === "inline")]
+      : known.colors,
+    ...(gives.has("themes") && { themes }),
+    typeStyles: gives.has("textStyles")
+      ? [...typeStyles, ...known.typeStyles.filter((s) => s.kind !== "app")]
+      : known.typeStyles,
   };
   const scales = {
-    spacing: Object.keys(map.spacing).length > 0 ? spacing : (known.scales?.spacing ?? []),
-    radii: Object.keys(map.radii).length > 0 ? radii : (known.scales?.radii ?? []),
+    spacing: gives.has("spacing") ? spacing : (known.scales?.spacing ?? []),
+    radii: gives.has("radii") ? radii : (known.scales?.radii ?? []),
   };
   if (scales.spacing.length > 0 || scales.radii.length > 0) tokens.scales = scales;
   else delete tokens.scales;
@@ -384,11 +456,18 @@ async function definitionAt(
   return { file, line, code, definition };
 }
 
+/** Where a value is written: its line is the one its text starts on, which may be below the map's. */
 const locationOf = (
   file: string,
-  line: number,
+  code: string,
   found: { start: number; end: number; kind: ValueLocation["kind"] },
-): ValueLocation => ({ file, line, start: found.start, end: found.end, kind: found.kind });
+): ValueLocation => ({
+  file,
+  line: lineOf(code, found.start),
+  start: found.start,
+  end: found.end,
+  kind: found.kind,
+});
 
 /** A color read, and where its value is written: one of a light and a dark given together, for `pair`. */
 interface Located {
@@ -495,7 +574,7 @@ async function colorAt(
           : `${written.name} is ${through.value} there, not ${value}`,
         at: given.at,
       };
-    const via: CodeSpan = { file: at.file, line: at.line, start: written.start, end: written.end };
+    const via = spanOf(at.file, at.code, written);
     return {
       value: reached,
       ...(writtenAs.length > 1 && { writtenAs }),
@@ -508,7 +587,7 @@ async function colorAt(
   if (match)
     return {
       value,
-      location: locationOf(at.file, at.line, match),
+      location: locationOf(at.file, at.code, match),
       ...((!("colors" in written) || at.definition.ofPair) && { pair: true }),
     };
   const there = found[0];
@@ -529,7 +608,7 @@ async function numberAt(
   const at = await definitionAt(texts, reference, given.at);
   if ("why" in at) return at;
   const found = numberValue(at.code, at.definition, nameOf(reference));
-  if (found?.value === given.value) return { location: locationOf(at.file, at.line, found) };
+  if (found?.value === given.value) return { location: locationOf(at.file, at.code, found) };
   return {
     kind: found ? "other-value" : "no-number",
     why: found
@@ -573,7 +652,7 @@ async function sizeThroughName(
   const { number } = size;
   return {
     value: number.value,
-    location: { ...locationOf(defined.file, lineOf(defined.code, number.start), number), via: through },
+    location: { ...locationOf(defined.file, defined.code, number), via: through },
   };
 }
 
@@ -679,7 +758,24 @@ const IN_IMPORT = "(?:(?!\\bimport\\b)[^;])";
 const IMPORT_ENDINGS = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js"];
 
 const escapedName = (name: string) => name.replace(/\$/g, "\\$");
-const lineOf = (code: string, at: number) => lineNumbers(code, [at])[0] ?? 1;
+/** The line `at` is on, from the file's line starts, found once per file. */
+function lineOf(code: string, at: number): number {
+  let starts = lineStarts.get(code);
+  if (!starts) {
+    starts = [0];
+    for (let i = code.indexOf("\n"); i !== -1; i = code.indexOf("\n", i + 1)) starts.push(i + 1);
+    lineStarts.set(code, starts);
+  }
+  // The last line starting at or before `at`.
+  let [low, high] = [0, starts.length - 1];
+  while (low < high) {
+    const middle = (low + high + 1) >> 1;
+    if ((starts[middle] ?? 0) <= at) low = middle;
+    else high = middle - 1;
+  }
+  return low + 1;
+}
+const lineStarts = new Map<string, number[]>();
 const spanOf = (file: string, code: string, span: { start: number; end: number }): CodeSpan => ({
   file,
   line: lineOf(code, span.start),
@@ -719,30 +815,36 @@ const WEIGHT_VALUES: Record<(typeof AGENT_WEIGHTS)[number], number> = {
 
 /** A text style the map gives, checked part by part where it says it's written. A part the code there gives
  * another value for refuses the style; one Designlane can't read there (a family from a spread, a size worked out
- * as the app runs) is kept from the map without a place, so it's listed but never edited. The style is kept when
- * the code bears out at least one of its parts. */
+ * as the app runs) is left out of the style, not taken from the map. The style is kept when the code bears out at
+ * least one of its parts. */
 async function textStyleAt(
   code: Code,
   reference: string,
   style: z.infer<typeof TextStyleSchema>,
-): Promise<Read<{ locations: TypeLocations }>> {
+): Promise<Read<{ locations: TypeLocations; unread: StylePart[] }>> {
   if (style.size === undefined && !style.family)
     return { kind: "no-size-or-family", why: "it gives neither a size nor a family", at: style.at };
   const at = await definitionAt(code.texts, reference, style.at);
   if ("why" in at) return at;
   const written = textStyleValue(at.file, at.code, at.definition);
-  const parts: Part[] = [];
-  if (style.size !== undefined) parts.push(await sizePart(code, at, written, style.size));
-  if (style.family) parts.push(familyPart(at, written, style.family));
-  if (style.weight) parts.push(weightPart(at, written, style.weight));
-  const failures = parts.filter(isFailure);
+  const parts: [StylePart, Part][] = [];
+  if (style.size !== undefined) parts.push(["size", await sizePart(code, at, written, style.size)]);
+  if (style.family) parts.push(["family", familyPart(at, written, style.family)]);
+  if (style.weight) parts.push(["weight", weightPart(at, written, style.weight)]);
+  const failures = parts.flatMap(([, part]) => (isFailure(part) ? [part] : []));
   const wrong = failures.find((part) => !part.unread);
   if (wrong) return failureAt(wrong, style.at);
-  const locations: TypeLocations = Object.assign({}, ...parts.filter((part) => !isFailure(part)));
-  const [unread] = failures;
-  if (Object.keys(locations).length === 0 && unread) return failureAt(unread, style.at);
-  return { locations };
+  const locations: TypeLocations = Object.assign(
+    {},
+    ...parts.map(([, part]) => (isFailure(part) ? {} : part)),
+  );
+  const [first] = failures;
+  if (Object.keys(locations).length === 0 && first) return failureAt(first, style.at);
+  return { locations, unread: parts.flatMap(([name, part]) => (isFailure(part) ? [name] : [])) };
 }
+
+/** A text style's parts a map gives, each checked on its own. */
+type StylePart = "size" | "family" | "weight";
 
 /** A part of a text style not borne out: `unread` when the code gives it in a way Designlane can't read there,
  * rather than not at all (a part not written is the platform's default, which the map's other value isn't). */
@@ -756,14 +858,14 @@ type StyleAt = { file: string; line: number; code: string };
 async function sizePart(code: Code, at: StyleAt, written: TextStyleValue, wanted: number): Promise<Part> {
   // A size written as a name (`fontSize: fontScale.finePrint`) is the number that name is defined as.
   const size = written.size
-    ? { value: written.size.value, location: locationOf(at.file, at.line, written.size) }
+    ? { value: written.size.value, location: locationOf(at.file, at.code, written.size) }
     : written.sizeName && (await sizeThroughName(code, at.file, at.code, written.sizeName));
   if (!size)
     return {
       kind: "no-size",
       why: "no size is written there",
       at: "",
-      unread: !!(written.sized || written.builtOn),
+      unread: !!(written.sized || written.partial),
     };
   if ("why" in size) return { ...size, unread: true };
   if (size.value !== wanted)
@@ -784,16 +886,19 @@ function familyPart(at: StyleAt, written: TextStyleValue, wanted: string): Part 
     // Compose names the platform's font too: `FontFamily.Default`, `FontFamily.SansSerif`.
     if (family && !/^FontFamily\.(?:Default|SansSerif)$/.test(family.value))
       return { kind: "other-value", why: `its family there is ${family.value}, not the platform's`, at: "" };
+    // None written is the platform's, unless what the definition doesn't write may be given elsewhere.
+    if (!family && written.partial)
+      return { kind: "no-family", why: "its family may be given elsewhere", at: "", unread: true };
     return {};
   }
-  // Not written is no family but the platform's, unless the style is built on one that gives it.
+  // Not written is no family but the platform's, unless it may be given elsewhere.
   const notWritten = (unread: boolean): Unread => ({
     kind: "no-family",
     why: `the family ${wanted} isn't written there`,
     at: "",
     unread,
   });
-  if (!family) return notWritten(!!written.builtOn);
+  if (!family) return notWritten(!!written.partial);
   const name = wanted.toLowerCase();
   if (family.kind === "literal") {
     // A font's file name names its family and weight: `Inter-SemiBold`.
@@ -801,7 +906,7 @@ function familyPart(at: StyleAt, written: TextStyleValue, wanted: string): Part 
     const kind = value === name ? "literal" : value.startsWith(`${name}-`) ? "family-name" : undefined;
     if (!kind)
       return { kind: "other-value", why: `its family there is ${family.value}, not ${wanted}`, at: "" };
-    return { fontFamily: locationOf(at.file, at.line, { ...family, kind }) };
+    return { fontFamily: locationOf(at.file, at.code, { ...family, kind }) };
   }
   // Compose's font is a resource the family names: `FontFamily(Font(R.font.inter_variable))` for Inter.
   const font = fontOf(at.code, family);
@@ -812,7 +917,7 @@ function familyPart(at: StyleAt, written: TextStyleValue, wanted: string): Part 
     return { kind: "other-value", why: `its font there is R.font.${resource[1]}, not ${wanted}`, at: "" };
   const start = font.start + resource.index + resource[0].length - (resource[1] ?? "").length;
   return {
-    fontFamily: locationOf(at.file, at.line, {
+    fontFamily: locationOf(at.file, at.code, {
       start,
       end: start + (resource[1] ?? "").length,
       kind: "family-name",
@@ -829,18 +934,22 @@ function weightPart(at: StyleAt, written: TextStyleValue, wanted: (typeof AGENT_
         why: `its weight there is ${written.weight.value}, not ${wanted}`,
         at: "",
       };
-    return { fontWeight: locationOf(at.file, at.line, written.weight) };
+    return { fontWeight: locationOf(at.file, at.code, written.weight) };
   }
   // Text given no weight is regular, so a regular style's weight needn't be written, and has no place. One given a
   // weight Designlane doesn't read (`.bold()`, `Inter-Bold`) isn't regular, but may be the map's other weight.
-  if (wanted === "regular")
-    return written.weighted
-      ? { kind: "no-weight", why: "a weight is written there, so it isn't regular", at: "" }
-      : {};
+  if (wanted === "regular") {
+    if (written.weighted)
+      return { kind: "no-weight", why: "a weight is written there, so it isn't regular", at: "" };
+    // None written is regular, unless what the definition doesn't write may be given elsewhere.
+    if (written.partial)
+      return { kind: "no-weight", why: "its weight may be given elsewhere", at: "", unread: true };
+    return {};
+  }
   return {
     kind: "no-weight",
     why: `the weight ${wanted} isn't written there`,
     at: "",
-    unread: !!(written.weighted || written.builtOn),
+    unread: !!(written.weighted || written.partial),
   };
 }

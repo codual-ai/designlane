@@ -363,13 +363,17 @@ describe("agent map: what leads", () => {
     ]);
   });
 
-  it("tells a map from the first agent file, and refuses a map that isn't one", async () => {
+  it("tells a map from the first agent file, refuses a map that isn't one, and an entry that isn't one", async () => {
     expect(isMap({ version: 1, colors: {} })).toBe(true);
     expect(isMap({ colors: {} })).toBe(false);
     const scan = await scanRepo(await tempDir({ "App/Theme.swift": SWIFT_THEME }));
-    await expect(
-      applyMap(scan, { version: 1, colors: { a: { light: { value: "#fff", at: "nowhere" } } } }),
-    ).rejects.toThrow(/file:line/);
+    const entry = await applyMap(scan, {
+      version: 1,
+      colors: { a: { light: { value: "#fff", at: "nowhere" } } },
+    });
+    expect(entry.unconfirmed.map((u) => [u.kind, /file:line/.test(u.why)])).toEqual([
+      ["invalid-entry", true],
+    ]);
     await expect(applyMap(scan, { version: 2 })).rejects.toThrow(/expected shape/);
   });
 });
@@ -1281,7 +1285,7 @@ describe("agent map: a text style checked part by part", () => {
     ].join("\n"),
   };
 
-  it("keeps a style by the parts it reads, and those from a spread without a place, for no edit to change", async () => {
+  it("keeps a style by the parts it reads, and leaves out those from a spread, not taking them from the map", async () => {
     const { reading, tokens, at } = await read(RN, {
       textStyles: {
         "textVariants.finePrint": {
@@ -1294,7 +1298,7 @@ describe("agent map: a text style checked part by part", () => {
     });
     expect(reading.unconfirmed).toEqual([]);
     const style = tokens?.typeStyles.find((s) => s.reference === "textVariants.finePrint");
-    expect(style).toMatchObject({ family: "Brand Sans", size: 9, weight: "bold" });
+    expect(style).toMatchObject({ family: "", size: 9, inherits: ["family", "weight"] });
     expect(Object.keys(style?.locations ?? {})).toEqual(["fontSize"]);
     expect(at(style?.locations?.fontSize)).toBe("9");
   });
@@ -1530,5 +1534,155 @@ describe("agent map: colors a JSON file names", () => {
       // A key only named like it is another's.
       ["colors.primary", "no primary is defined there"],
     ]);
+  });
+});
+
+describe("agent map: what a text style built on another doesn't write", () => {
+  it("is left out, not taken as the platform's font or a regular weight", async () => {
+    const { tokens } = await read(
+      {
+        "package.json": '{ "dependencies": { "react-native": "0.76.0" } }',
+        "src/S.tsx": 'import { View } from "react-native";\nexport function S() { return <View />; }',
+        "src/type.ts": [
+          "const base = { fontFamily: 'Inter', fontWeight: '700' };",
+          "export const type = {",
+          "  body: { ...base, fontSize: 16 },",
+          "};",
+        ].join("\n"),
+      },
+      { textStyles: { "type.body": { family: "system", size: 16, weight: "regular", at: "src/type.ts:3" } } },
+    );
+    expect(tokens?.typeStyles.find((s) => s.reference === "type.body")).toMatchObject({
+      family: "",
+      size: 16,
+      inherits: ["family", "weight"],
+    });
+  });
+});
+
+describe("agent map: an entry not in the map's shape", () => {
+  it("is left out with why, and the rest of the map is still checked", async () => {
+    const { reading, tokens } = await read(
+      { "App/Theme.swift": SWIFT_THEME },
+      {
+        colors: {
+          "Theme.accent": { light: { value: "#3366cc", at: "App/Theme.swift:5" } },
+          "Theme.broken": { dark: { value: "#000000", at: "App/Theme.swift:4" } },
+        },
+        themes: { Night: { "Theme.surface": { dark: { value: "#121212", at: "App/Theme.swift:4" } } } },
+      },
+    );
+    expect(reading.unconfirmed.map((u) => [u.reference, u.kind, u.at])).toEqual([
+      ["Theme.broken", "invalid-entry", "App/Theme.swift:4"],
+      ["Night: Theme.surface", "invalid-entry", "App/Theme.swift:4"],
+    ]);
+    expect(tokens?.colors.find((c) => c.reference === "Theme.accent")?.light).toBe("#3366cc");
+  });
+
+  it("refuses a map whose section isn't a record of entries", async () => {
+    const scan = await scanRepo(await tempDir({ "App/Theme.swift": SWIFT_THEME }));
+    await expect(applyMap(scan, { version: 1, colors: [{}] })).rejects.toThrow(/expected shape/);
+    await expect(applyMap(scan, { version: 1, themes: [{}] })).rejects.toThrow(/expected shape/);
+  });
+
+  it("still leads its kind when every entry in it is malformed", async () => {
+    const { tokens } = await read(
+      { "App/Theme.swift": SWIFT_THEME },
+      { colors: { "Theme.tint": { dark: { value: "#3366cc", at: "App/Theme.swift:5" } } } },
+    );
+    // Not Designlane's own colors in place of the map's: the map gave colors, none of which the code bears out.
+    expect(tokens?.colors.filter((c) => c.kind !== "inline")).toEqual([]);
+  });
+});
+
+describe("agent map: a text style from the app's own font helper", () => {
+  it("leaves out the family and weight a helper may give, however it's qualified", async () => {
+    const lines = [
+      "enum Type {",
+      "  static let a = StyleGuide.Font.inter(size: 14)",
+      "  static let b = fonts.inter(size: 14)",
+      "  static let c = Font.system(size: 14)",
+      "  static let d = Font.title.lowercaseSmallCaps()",
+      "  static let e = Font.body.uppercaseSmallCaps().weight(.bold)",
+      "  static let f = SwiftUI.Font.body.lowercaseSmallCaps()",
+      "}",
+    ];
+    const style = { family: "system", size: 14, weight: "regular" } as const;
+    const { tokens } = await read(APPS.swift.files(lines), {
+      textStyles: {
+        "Type.a": { ...style, at: "App/Theme.swift:3" },
+        "Type.b": { ...style, at: "App/Theme.swift:4" },
+        "Type.c": { ...style, at: "App/Theme.swift:5" },
+        // A platform style's modifiers are the platform's: its family is the system's.
+        "Type.d": { family: "system", at: "App/Theme.swift:6" },
+        "Type.e": { family: "system", weight: "bold", at: "App/Theme.swift:7" },
+        "Type.f": { family: "system", at: "App/Theme.swift:8" },
+      },
+    });
+    const of = (reference: string) => tokens?.typeStyles.find((s) => s.reference === reference);
+    expect([of("Type.a")?.inherits, of("Type.b")?.inherits, of("Type.c")?.inherits]).toEqual([
+      ["family", "weight"],
+      ["family", "weight"],
+      undefined,
+    ]);
+    expect([of("Type.d")?.family, of("Type.e")?.family, of("Type.f")?.family]).toEqual([
+      "System",
+      "System",
+      "System",
+    ]);
+  });
+
+  it("keeps a bare size, and leaves out the family and weight given elsewhere", async () => {
+    const { tokens } = await read(APPS.swift.files(["enum Type {", "  static let title = 28", "}"]), {
+      textStyles: { "Type.title": { family: "Inter", size: 28, weight: "bold", at: "App/Theme.swift:3" } },
+    });
+    expect(tokens?.typeStyles.find((s) => s.reference === "Type.title")).toMatchObject({
+      family: "",
+      size: 28,
+      inherits: ["family", "weight"],
+    });
+  });
+
+  it("is only Swift's: a Kotlin call around a style isn't one", async () => {
+    const lines = ["object Type {", "  val body = kotlin.requireNotNull(TextStyle(fontSize = 14.sp))", "}"];
+    const { tokens } = await read(APPS.kotlin.files(lines), {
+      textStyles: {
+        "Type.body": { family: "system", size: 14, weight: "regular", at: "app/src/main/java/a/Theme.kt:3" },
+      },
+    });
+    expect(tokens?.typeStyles.find((s) => s.reference === "Type.body")).toMatchObject({ family: "System" });
+    expect(tokens?.typeStyles.find((s) => s.reference === "Type.body")?.inherits).toBeUndefined();
+  });
+});
+
+describe("agent map: where a value is written", () => {
+  it("is the line its text starts on, which may be below the map's", async () => {
+    const lines = ["enum Type {", '  static let body = Font.custom("Inter",', "    size: 17)", "}"];
+    const { tokens } = await read(APPS.swift.files(lines), {
+      textStyles: { "Type.body": { family: "Inter", size: 17, at: "App/Theme.swift:3" } },
+    });
+    const body = tokens?.typeStyles.find((s) => s.reference === "Type.body");
+    expect([body?.locations?.fontFamily?.line, body?.locations?.fontSize?.line]).toEqual([3, 4]);
+  });
+});
+
+describe("agent map: many entries in one file", () => {
+  it("speed: finds each value's line quickly", async () => {
+    const count = 15000;
+    const lines = [
+      "enum P {",
+      ...Array.from({ length: count }, (_, i) => `  static let c${i} = "#3366cc"`),
+      "}",
+    ];
+    const colors = Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [
+        `P.c${i}`,
+        { light: { value: "#3366cc", at: `App/Theme.swift:${i + 3}` } },
+      ]),
+    );
+    const started = performance.now();
+    const { reading } = await read(APPS.swift.files(lines), { colors });
+    expect(performance.now() - started).toBeLessThan(8000);
+    expect(reading.confirmed).toBe(count);
   });
 });

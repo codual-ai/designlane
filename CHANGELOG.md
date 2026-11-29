@@ -13,6 +13,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Checking an agent's map leaves out an entry that isn't in the map's shape (a theme's color with only a dark value)
+  and says why, in `designlane/agent-check.json` too, rather than refusing the whole map.
+- Checking an agent's map gives each value the line its text starts on, which may be below the line the map gives.
+- A platform text style changed where it's used (`.headline.bold()`) is a one-off of it, for drift to flag, not a
+  named text style.
 - `designlane prompt` asks the agent for the tokens the code declares for the whole app, including the raw palette,
   values a design-system module declares for one of its components, and tokens nothing uses yet, and to leave out a
   value one screen or feature sets for itself, even when it's named. docs/how-we-check.md says what counts as a token.
@@ -30,8 +35,8 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 - Checking an agent's map checks a text style part by part: it's kept when the code bears out its size, family or
   weight, and refused only when the code gives one of them another value, or none where nothing could give it. A part
-  it takes from a style it's built on (`...base`, `base.copy(…)`) or a weight given by a condition is kept from the map
-  with no place, so changing it from Figma is refused. A size written as a name (`fontSize: fontScale.small`) is read
+  it takes from a style it's built on (`...base`, `base.copy(…)`), from the app's own font helper, or a weight given by
+  a condition is left out of the style, not taken from the map. A size written as a name (`fontSize: fontScale.small`) is read
   through it, in another file too, and through a default import (`import variables from './variables'`), and a size
   in a call the style is built with (`AppTextStyle(TextStyle(fontSize = 16.sp))`) when it's the only one.
 - Checking an agent's map reads an Android color resource or theme item written as another's name
