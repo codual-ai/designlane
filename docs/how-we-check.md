@@ -29,6 +29,11 @@ All three tiers count:
 
 A token counts even when nothing uses it yet.
 
+A platform's own text style the app uses as its type scale, such as iOS's `.body` or `.headline`, counts too, as a
+platform style: the app takes it as its scale, though no line of the app declares it. Designlane lists it from the
+app's uses, and it has no place to edit. The same style changed where it's used, such as `.headline` made bold at one
+call, is a one-off of it, not a style of its own.
+
 ## The three outcomes
 
 Every design value in the code is one of three things, and each has a right answer:
@@ -57,8 +62,10 @@ Three readings of an app can disagree:
 - **The coding agent's map**: what an agent lists as the design system (see the README). Its instructions,
   `designlane prompt`, use the definition above.
 - **Designlane's check of the map**: each entry the agent lists is confirmed if the code bears it out, or refused with
-  the reason. A text style is checked part by part: it's refused when the code gives a part another value, and kept
-  when it bears out at least one, with a part it can't read there (one from a style it's built on) left unchecked.
+  the reason. The app's own named tokens Designlane read in the code but the map leaves out are listed for the agent
+  to look at. A text style is checked part by part: it's refused when the code gives a part another value, and kept
+  when it bears out at least one, with a part it can't read there (one from a style it's built on) left out, not taken
+  from the map.
 
 None of them is the answer. What a value really is gets decided against the definition above, by reading where it's
 declared and how the app uses it.
