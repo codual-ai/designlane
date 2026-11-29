@@ -13,6 +13,11 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- Checking an agent's map reads more of how apps write their text styles: a name in another case (`h1` for `H1`), a
+  Swift case whose value is returned on the line below it, an Android style the map gives at one of its items' lines,
+  and a JavaScript family written as an owner's member (`fontFamily: fonts.bold`), read through TypeScript's parser
+  to the string an object literal gives it, in its file or the one it's imported from, only where nothing may change
+  it.
 - Checking an agent's map reads more of how apps write their tokens:
   - Swift: a palette enum's hex digits without a `#` (`case pink90 = "4f092a"`), a light and a dark given as names
     (`UIColor(light: .gray70, dark: .gray60)`), an asset catalog color by its generated symbol

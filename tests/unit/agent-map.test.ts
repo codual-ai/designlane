@@ -2320,6 +2320,49 @@ describe("agent map: many keys in a TypeScript file", () => {
   });
 });
 
+describe("agent map: many styles naming one family", () => {
+  it("speed: follows the family's name once", async () => {
+    const count = 3000;
+    const files = {
+      ...APPS.js.files([
+        "import { fonts } from './fonts';",
+        ...Array.from({ length: count }, (_, i) => `export const s${i} = { fontFamily: fonts.regular };`),
+      ]),
+      "src/fonts.ts": "export const fonts = { regular: 'Lato' };",
+    };
+    const textStyles = Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [`s${i}`, { family: "Lato", at: `src/theme.ts:${i + 3}` }]),
+    );
+    const started = performance.now();
+    const { reading } = await read(files, { textStyles });
+    expect(performance.now() - started).toBeLessThan(4000);
+    expect(reading.confirmed).toBe(count);
+  });
+});
+
+describe("agent map: many styles naming different families", () => {
+  it("speed: looks for each name only in the files that write it", async () => {
+    const count = 3000;
+    const files = {
+      ...APPS.js.files([
+        "import { fonts } from './fonts';",
+        ...Array.from({ length: count }, (_, i) => `export const s${i} = { fontFamily: fonts.f${i} };`),
+      ]),
+      "src/fonts.ts": `export const fonts = {\n${Array.from({ length: count }, (_, i) => `  f${i}: 'Lato',`).join("\n")}\n};`,
+      ...Object.fromEntries(
+        Array.from({ length: 200 }, (_, i) => [`src/screen${i}.ts`, "export const a = 1;\n".repeat(50)]),
+      ),
+    };
+    const textStyles = Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [`s${i}`, { family: "Lato", at: `src/theme.ts:${i + 3}` }]),
+    );
+    const started = performance.now();
+    const { reading } = await read(files, { textStyles });
+    expect(performance.now() - started).toBeLessThan(4000);
+    expect(reading.confirmed).toBe(count);
+  });
+});
+
 describe("agent map: palette cases at scale", () => {
   it("speed: reads thousands of cases after thousands of other scopes quickly, in files taken in turn", async () => {
     const { colorValue } = await import("../../src/scan/map-values.js");
@@ -3386,5 +3429,467 @@ describe("agent map: Android dimensions and arrays", () => {
     );
     expect(reading.unconfirmed).toEqual([]);
     expect(tokens?.typeStyles.filter((s) => s.kind === "app").map((s) => s.size)).toEqual([22, 22]);
+  });
+});
+
+describe("agent map: text styles written in more ways", () => {
+  it("reads a name the map gives in another case, and no other name", async () => {
+    const lines = ["export const type = {", "  h1: { fontSize: 50 },", "  h2: { fontSize: 38 },", "};"];
+    const { reading } = await read(APPS.js.files(lines), {
+      textStyles: {
+        H1: { size: 50, at: "src/theme.ts:3" },
+        H3: { size: 38, at: "src/theme.ts:4" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["H3"]);
+  });
+
+  it("reads a Swift case's value returned on the line below, and not one that does more", async () => {
+    const lines = [
+      "enum Type {",
+      "  case heading, body",
+      "  var font: UIFont {",
+      "    switch self {",
+      "    case .heading:",
+      "      return UIFont.systemFont(ofSize: 28)",
+      "    case .body:",
+      "      return UIFont.systemFont(ofSize: 17)",
+      "      print(1)",
+      "    }",
+      "  }",
+      "}",
+    ];
+    const { reading } = await read(APPS.swift.files(lines), {
+      textStyles: {
+        "Type.heading": { size: 28, family: "system", at: "App/Theme.swift:6" },
+        "Type.body": { size: 17, family: "system", at: "App/Theme.swift:8" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["Type.body"]);
+  });
+
+  it("reads an Android style the map gives at one of its items' lines", async () => {
+    const files = {
+      "app/src/main/java/a/Main.kt":
+        'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
+      "app/src/main/res/values/styles.xml": [
+        "<resources>",
+        '  <style name="TextBottomNav">',
+        '    <item name="android:textSize">11sp</item>',
+        "  </style>",
+        '  <style name="Empty"/>',
+        '  <dimen name="gap">4dp</dimen>',
+        "</resources>",
+      ].join("\n"),
+    };
+    const { reading } = await read(files, {
+      textStyles: {
+        "R.style.TextBottomNav": { size: 11, at: "app/src/main/res/values/styles.xml:3" },
+        // Outside any style: no style's.
+        "R.style.Empty": { size: 4, at: "app/src/main/res/values/styles.xml:6" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["R.style.Empty"]);
+  });
+
+  it("reads a JavaScript family written as a name, through the name", async () => {
+    const files = {
+      ...APPS.js.files([
+        "import fonts from './fonts';",
+        "export const button = {",
+        "  fontFamily: fonts.bold,",
+        "};",
+        "export const caption = {",
+        "  fontFamily: fonts.regular,",
+        "};",
+      ]),
+      "src/fonts.ts": "export default {\n  bold: 'Lato',\n  regular: 'Lato',\n};",
+    };
+    const { reading, tokens, at } = await read(files, {
+      textStyles: {
+        button: { family: "Lato", at: "src/theme.ts:3" },
+        caption: { family: "Inter", at: "src/theme.ts:6" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => [u.reference, u.kind])).toEqual([["caption", "other-value"]]);
+    const button = tokens?.typeStyles.find((s) => s.reference === "button");
+    expect(at(button?.locations?.fontFamily)).toBe("Lato");
+  });
+
+  it("takes a family only from an owner declared as a literal, not one a scope, a call or a condition gives", async () => {
+    const files = {
+      ...APPS.js.files([
+        "import { fonts } from './fonts';",
+        "for (const fonts of [{ regular: 'Inter' }]) {",
+        "  const a = { fontFamily: fonts.regular };",
+        "}",
+        "try {} catch (fonts) {",
+        "  const b = { fontFamily: fonts.regular };",
+        "}",
+        "const opaque = getFonts();",
+        "export const c = { fontFamily: opaque.regular };",
+        "const maybe = false ? { regular: 'Lato' } : {};",
+        "export const d = { fontFamily: maybe.regular };",
+        "const spread = { ...base, regular: 'Lato' };",
+        "export const e = { fontFamily: spread.regular };",
+        "export const f = { fontFamily: fonts.regular };",
+        "const changed = { regular: 'Lato' };",
+        "changed.regular = 'Inter';",
+        "export const g = { fontFamily: changed.regular };",
+        "import { renamed } from './renamed';",
+        "export const h = { fontFamily: renamed.regular };",
+        "const proto = { __proto__: 'Lato' };",
+        "export const i = { fontFamily: proto.__proto__ };",
+      ]),
+      "src/fonts.ts": "export const fonts = { regular: 'Lato' };",
+      "src/other.ts": "export const opaque = { regular: 'Lato' };",
+      "src/renamed.ts":
+        "const renamed = { regular: 'Lato' };\nconst actual = { regular: 'Inter' };\nexport { actual as renamed };",
+    };
+    const { reading } = await read(files, {
+      textStyles: Object.fromEntries(
+        [
+          ["a", 4],
+          ["b", 7],
+          ["c", 10],
+          ["d", 12],
+          ["e", 14],
+          ["f", 15],
+          ["g", 18],
+          ["h", 20],
+          ["i", 22],
+        ].map(([reference, line]) => [reference, { family: "Lato", at: `src/theme.ts:${line}` }]),
+      ),
+    });
+    // `f` too: the file binds `fonts` again (the loop's, the catch's), so none of its `fonts` is surely the import.
+    expect(reading.unconfirmed.map((u) => u.reference).sort()).toEqual([
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "f",
+      "g",
+      "h",
+      "i",
+    ]);
+  });
+
+  it("takes a family through an import by its own name or an alias, and not through a write or an escape", async () => {
+    const files = {
+      ...APPS.js.files([
+        "import { fonts } from './fonts';",
+        "import { actual as aliased } from './aliased';",
+        "export const a = { fontFamily: fonts.regular };",
+        "export const b = { fontFamily: aliased.regular };",
+        "const local = { regular: 'Lato' };",
+        "(local).regular = 'Inter';",
+        "export const c = { fontFamily: local.regular };",
+        "const escaped = { '\\u0061': 'Lato', a: 'Inter' };",
+        "export const d = { fontFamily: escaped['\\u0061'] };",
+      ]),
+      "src/fonts.ts": "export const fonts = { regular: 'Lato' };",
+      "src/aliased.ts": "export const actual = { regular: 'Lato' };",
+    };
+    const { reading } = await read(files, {
+      textStyles: {
+        a: { family: "Lato", at: "src/theme.ts:4" },
+        b: { family: "Lato", at: "src/theme.ts:5" },
+        c: { family: "Lato", at: "src/theme.ts:8" },
+        d: { family: "Lato", at: "src/theme.ts:10" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference).sort()).toEqual(["c", "d"]);
+  });
+
+  it("doesn't take a family from an owner a nested object of escapes from, or a loop writes", async () => {
+    const files = {
+      ...APPS.js.files([
+        "const fonts = { group: { regular: 'Lato' } };",
+        "const group = fonts.group;",
+        "export const a = { fontFamily: fonts.group.regular };",
+        "const looped = { group: { regular: 'Lato' } };",
+        "for ([looped.group.regular] of [['Inter']]) {}",
+        "export const b = { fontFamily: looped.group.regular };",
+        "const kept = { group: { regular: 'Lato' } };",
+        "export const c = { fontFamily: kept.group.regular };",
+      ]),
+    };
+    const { reading } = await read(files, {
+      textStyles: {
+        a: { family: "Lato", at: "src/theme.ts:4" },
+        b: { family: "Lato", at: "src/theme.ts:7" },
+        c: { family: "Lato", at: "src/theme.ts:9" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference).sort()).toEqual(["a", "b"]);
+  });
+
+  it("doesn't take a family through an export imported twice, nor mix up keys, nor fail on a long chain", async () => {
+    const files = {
+      ...APPS.js.files([
+        "import { fonts as a, fonts as b } from './fonts';",
+        "b.regular = 'Inter';",
+        "export const first = { fontFamily: a.regular };",
+        "const keys = { 'a\\u0000b': 'Lato', a: { b: 'Inter' } };",
+        "export const second = { fontFamily: keys['a\\u0000b'] };",
+        "export const third = { fontFamily: keys.a.b };",
+      ]),
+      "src/fonts.ts": "export const fonts = { regular: 'Lato' };",
+    };
+    const { reading } = await read(files, {
+      textStyles: {
+        first: { family: "Lato", at: "src/theme.ts:4" },
+        second: { family: "Lato", at: "src/theme.ts:6" },
+        third: { family: "Lato", at: "src/theme.ts:7" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => [u.reference, u.kind]).sort()).toEqual([
+      ["first", "no-family"],
+      ["third", "other-value"],
+    ]);
+    // Another name for the same file's owner, however the module's spelled or the owner's exported.
+    for (const [imports, change, use, exported] of [
+      ["import { fonts as a } from './fonts';\nimport { fonts as b } from './fonts.ts';", "b", "a", ""],
+      [
+        "import { fonts } from './fonts';\nimport { other } from './fonts';",
+        "other",
+        "fonts",
+        "\nexport { fonts as other };",
+      ],
+      [
+        "import { fonts } from './fonts';\nconst { fonts: other } = await import('./fonts');",
+        "other",
+        "fonts",
+        "",
+      ],
+      ["import { fonts } from './fonts';\nconst other = (await import(where)).fonts;", "other", "fonts", ""],
+      ["import { fonts } from './fonts';\nimport other = require('./fonts');", "other", "fonts", ""],
+      ["import { fonts } from './fonts';\nconst other = (require)('./fonts').fonts;", "other", "fonts", ""],
+      ["import { fonts } from './fonts';\nconst load = require;", "unrelated", "fonts", ""],
+      ["import { fonts as a } from './fonts';\nimport { fonts as b } from './shared';", "b", "a", ""],
+      ["import { fonts } from './fonts';\nimport * as other from './fonts.js';", "other.fonts", "fonts", ""],
+      // The declaring file changes it under its own other name.
+      [
+        "import { fonts } from './fonts';\n",
+        "unrelated",
+        "fonts",
+        "\nimport * as self from './fonts';\nself.fonts.regular = 'Inter';",
+      ],
+    ]) {
+      const twice = await read(
+        {
+          ...APPS.js.files([
+            `${imports}`,
+            `${change}.regular = 'Inter';`,
+            `export const s = { fontFamily: ${use}.regular };`,
+          ]),
+          "src/fonts.ts": `export const fonts = { regular: 'Lato' };${exported}`,
+          // `./shared` names two files: either may be the owner's.
+          "src/shared.ts": "export * from './fonts';",
+          "src/shared/index.ts": "export * from '../fonts';",
+        },
+        { textStyles: { s: { family: "Lato", at: "src/theme.ts:5" } } },
+      );
+      expect(twice.reading.unconfirmed.map((u) => u.reference)).toEqual(["s"]);
+    }
+    // A chain thousands of members long is read in a loop, not one call per member.
+    const { memberAt } = await import("../../src/scan/map-values.js");
+    const chain = `other${".a".repeat(16000)}`;
+    const code = `const noise = ${chain};`;
+    const start = code.indexOf("other");
+    expect(memberAt("src/theme.ts", code, { start, end: start + chain.length })?.length).toBe(16001);
+  });
+
+  it("reads an `.mjs` import from its `.mts` source, not a `.ts` of the name", async () => {
+    const { reading } = await read(
+      {
+        ...APPS.js.files([
+          "import { fonts } from './fonts.mjs';",
+          "export const a = { fontFamily: fonts.regular };",
+        ]),
+        "src/fonts.ts": "export const fonts = { regular: 'Lato' };",
+        "src/fonts.mjs.ts": "export const fonts = { regular: 'Lato' };",
+        "src/fonts.mts": "export const fonts = { regular: 'Inter' };",
+      },
+      { textStyles: { a: { family: "Lato", at: "src/theme.ts:3" } } },
+    );
+    expect(reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
+  });
+
+  it("doesn't take a family from a declaring file that imports the using one back", async () => {
+    for (const at of ["src/theme.ts:4", "./src/theme.ts:4", "src/../src/theme.ts:4"]) {
+      const { reading } = await read(
+        {
+          ...APPS.js.files([
+            "import { fonts } from './fonts';",
+            "export { fonts as alias };",
+            "export const s = { fontFamily: fonts.regular };",
+          ]),
+          "src/fonts.ts":
+            "import { alias } from './theme';\nexport const fonts = { regular: 'Lato' };\nalias.regular = 'Inter';",
+        },
+        { textStyles: { s: { family: "Lato", at } } },
+      );
+      expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["s"]);
+    }
+  });
+
+  it("sees a change through what only types it", async () => {
+    for (const change of ["(fonts.regular satisfies any)++;", "(<any>fonts.regular)++;"]) {
+      const { reading } = await read(
+        APPS.js.files([
+          "const fonts: { regular: any } = { regular: 'Lato' };",
+          change,
+          "export const s = { fontFamily: fonts.regular };",
+        ]),
+        { textStyles: { s: { family: "Lato", at: "src/theme.ts:4" } } },
+      );
+      expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["s"]);
+    }
+  });
+
+  it("reads code that comment blanking would hide, and a class's heritage, as code", async () => {
+    for (const between of [
+      "const r = /[//]/; fonts.regular = 'Inter';",
+      "const r = /[/*]/; fonts.regular = 'Inter'; /* */ /]/;",
+      "class C extends (fonts.regular = 'Inter', Object) {}",
+    ]) {
+      const { reading } = await read(
+        APPS.js.files([
+          "const fonts = { regular: 'Lato' };",
+          between,
+          "export const s = { fontFamily: fonts.regular };",
+        ]),
+        { textStyles: { s: { family: "Lato", at: "src/theme.ts:4" } } },
+      );
+      expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["s"]);
+    }
+  });
+
+  it("speed: finds many families in one long expression quickly", async () => {
+    const count = 4000;
+    // One expression over many lines, each term on its own, built as a deep tree of `+`.
+    const terms = Array.from({ length: count }, (_, i) => `  { s${i}: { fontFamily: fonts.regular } } +`);
+    const files = APPS.js.files([
+      "const fonts = { regular: 'Lato' };",
+      "export const values =",
+      ...terms,
+      "  {};",
+    ]);
+    const textStyles = Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [`s${i}`, { family: "Lato", at: `src/theme.ts:${i + 4}` }]),
+    );
+    const started = performance.now();
+    await read(files, { textStyles });
+    expect(performance.now() - started).toBeLessThan(6000);
+  });
+
+  it("doesn't take a family from an owner holding a function, which may change it", async () => {
+    const { reading } = await read(
+      APPS.js.files([
+        "const fonts = { regular: 'Lato', change() { this.regular = 'Inter'; } };",
+        "fonts.change`x`;",
+        "export const a = { fontFamily: fonts.regular };",
+      ]),
+      { textStyles: { a: { family: "Lato", at: "src/theme.ts:4" } } },
+    );
+    expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["a"]);
+  });
+
+  it("speed: finds the style a line is in quickly, past thousands of styles", async () => {
+    const count = 8000;
+    const files = {
+      "app/src/main/java/a/Main.kt":
+        'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
+      "app/src/main/res/values/styles.xml": [
+        "<resources>",
+        ...Array.from({ length: count }, (_, i) => `  <style name="S${i}"/>\n`),
+        "</resources>",
+      ].join("\n"),
+    };
+    const textStyles = Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [
+        `R.style.S${i}`,
+        { size: 11, at: `app/src/main/res/values/styles.xml:${2 * i + 3}` },
+      ]),
+    );
+    const started = performance.now();
+    await read(files, { textStyles });
+    expect(performance.now() - started).toBeLessThan(4000);
+  });
+
+  it("speed: reads a file of unterminated style tags quickly", async () => {
+    const files = {
+      "app/src/main/java/a/Main.kt":
+        'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
+      "app/src/main/res/values/styles.xml": `<resources>\n${"<style ".repeat(32000)}\n</resources>`,
+    };
+    const started = performance.now();
+    await read(files, {
+      textStyles: { "R.style.S": { size: 11, at: "app/src/main/res/values/styles.xml:1" } },
+    });
+    expect(performance.now() - started).toBeLessThan(4000);
+  });
+
+  it("speed: reads a long expression of an owner's members quickly", async () => {
+    const terms = Array(8000).fill("fonts.regular").join(" + ");
+    const files = APPS.js.files([
+      "const fonts = { regular: 'Lato' };",
+      `export const all = ${terms};`,
+      "export const a = { fontFamily: fonts.regular };",
+    ]);
+    const started = performance.now();
+    const { reading } = await read(files, { textStyles: { a: { family: "Lato", at: "src/theme.ts:4" } } });
+    expect(performance.now() - started).toBeLessThan(4000);
+    expect(reading.unconfirmed).toEqual([]);
+  });
+
+  it("doesn't take a family through a name it can't read, a bare one, or a font's file name", async () => {
+    const files = {
+      ...APPS.js.files([
+        "const fonts = { bold: getFamily() };",
+        "export const a = { fontFamily: fonts.bold };",
+        "import family from './font';",
+        "export const b = { fontFamily: family };",
+        "export const c = { fontFamily: weights.bold };",
+        "export const d = { fontFamily: fonts.group['['] };",
+        "export const e = { fontFamily: fonts.regular + ' 2' };",
+        "import { actual as aliased } from './aliased';",
+        "export const f = { fontFamily: aliased.regular };",
+        "export function make(fonts) {",
+        "  return { fontFamily: fonts.regular };",
+        "}",
+        "export const g = { fontFamily: typed.regular };",
+      ]),
+      "src/typed.ts": "type typed = { regular: 'Lato' };\nexport const typed = makeFonts();",
+      "src/aliased.ts":
+        "export const actual = { regular: 'Inter' };\nexport const aliased = { regular: 'Lato' };",
+      "src/other.ts": "export const fonts = { bold: 'Lato' };\nexport const family = 'Lato';",
+      "src/font.ts": "export default 'Inter';",
+      "src/weights.ts": "export const weights = { bold: 'Lato-Bold' };",
+    };
+    const { reading } = await read(files, {
+      textStyles: {
+        a: { family: "Lato", at: "src/theme.ts:3" },
+        b: { family: "Lato", at: "src/theme.ts:5" },
+        c: { family: "Lato", weight: "regular", at: "src/theme.ts:6" },
+        d: { family: "Lato", at: "src/theme.ts:7" },
+        e: { family: "Lato", at: "src/theme.ts:8" },
+        f: { family: "Lato", at: "src/theme.ts:10" },
+        "make.fonts": { family: "Lato", at: "src/theme.ts:12" },
+        g: { family: "Lato", at: "src/theme.ts:14" },
+      },
+    });
+    expect(reading.unconfirmed.map((u) => u.reference).sort()).toEqual([
+      "a",
+      "b",
+      "c",
+      "d",
+      "e",
+      "f",
+      "g",
+      "make.fonts",
+    ]);
   });
 });

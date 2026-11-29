@@ -9,11 +9,11 @@ import { z } from "zod";
 import { type Color, showColor } from "../edit/color-value.js";
 import { type Language, languageOf } from "../edit/notation.js";
 import { colorOf } from "../frameworks/css-color.js";
-import { lineNumbers } from "../frameworks/source-text.js";
 import { withOpacityRounded } from "../frameworks/swiftui-colors.js";
 import { listFiles, readText, realPathInside } from "./files.js";
 import {
   arrayElement,
+  bracketsOpenAt,
   colorValue,
   type Definition,
   definitionAt as definitionOnLine,
@@ -22,15 +22,20 @@ import {
   type FoundColor,
   forgetScopes,
   holdsColor,
+  importedName,
+  importsOf,
   isAssetCatalog,
   keyHolding,
   lineAt,
   lineStartsOf,
+  memberAt,
+  memberString,
   namedBefore,
   numberValue,
-  openBrackets,
+  onlyReadIn,
   outsideValues,
   ownerHolding,
+  readsOf,
   sizeName,
   type TextStyleValue,
   textStyleValue,
@@ -166,7 +171,9 @@ export const isMap = (json: unknown): boolean =>
 /** A place the map gives: the file and the line. */
 export function placeOf(at: string): { file: string; line: number } {
   const colon = at.lastIndexOf(":");
-  return { file: at.slice(0, colon), line: Number(at.slice(colon + 1)) };
+  // One spelling for each file: `./src/theme.ts` and `src/../src/theme.ts` are `src/theme.ts`.
+  const file = path.posix.normalize(at.slice(0, colon)).replace(/^\.\//, "");
+  return { file, line: Number(at.slice(colon + 1)) };
 }
 
 /** Why a map's entry wasn't confirmed, as a kind that stays the same release to release: what an agent fixing its
@@ -228,6 +235,8 @@ type Texts = (file: string) => Promise<string | undefined>;
  * written. */
 interface Code {
   texts: Texts;
+  /** Each file's text as written, its comments kept: what TypeScript's parser reads. */
+  originals: Texts;
   files: () => Promise<string[]>;
 }
 
@@ -238,8 +247,13 @@ export async function applyMap(scan: ScanResult, json: unknown): Promise<MapRead
   try {
     return await readMap(scan, json);
   } finally {
-    // Each file's line starts and scopes are kept while one map is read, then let go.
+    // Each file's line starts, scopes and family names are kept while one map is read, then let go.
     forgetScopes();
+    familyNames.clear();
+    styleTags.clear();
+    importCountCache.clear();
+    appFiles = undefined;
+    fileWords.clear();
   }
 }
 
@@ -255,14 +269,23 @@ async function readMap(scan: ScanResult, json: unknown): Promise<MapReading> {
   if (others.length)
     throw new Error("this repo has more than one app: run designlane and the agent in one app's folder");
   const cache = new Map<string, Promise<string | undefined>>();
+  const originalCache = new Map<string, Promise<string | undefined>>();
+  const originals: Texts = (file) => {
+    let text = originalCache.get(file);
+    if (!text) {
+      text = realPathInside(scan.root, file).then((real) => (real ? readText(real) : undefined));
+      originalCache.set(file, text);
+    }
+    return text;
+  };
   const texts: Texts = (file) => {
     let text = cache.get(file);
     if (!text) {
       // Read once, its comments blanked once: each of the file's entries reads the same code.
       const language = languageOf(file);
-      text = realPathInside(scan.root, file)
-        .then((real) => (real ? readText(real) : undefined))
-        .then((read) => (read !== undefined && language ? withoutComments(read, language) : read));
+      text = originals(file).then((read) =>
+        read !== undefined && language ? withoutComments(read, language) : read,
+      );
       cache.set(file, text);
     }
     return text;
@@ -272,7 +295,7 @@ async function readMap(scan: ScanResult, json: unknown): Promise<MapReading> {
     listed ??= listFiles(scan.root).then((list) => list.files.map((f) => f.rel));
     return listed;
   };
-  const code: Code = { texts, files };
+  const code: Code = { texts, originals, files };
   const unconfirmed: Unconfirmed[] = [...invalid];
   let confirmed = 0;
   const known = framework.tokens;
@@ -603,6 +626,36 @@ function dashedKey(
   return holds ? own : undefined;
 }
 
+/** The line the Android style holding the line `span` opens on, when `span` is one of its items' and not its own
+ * opening: the last `<style` before it, not closed, nor closing itself (`<style name="Empty"/>`). */
+function styleOpening(code: string, span: { start: number; end: number }): number | undefined {
+  if (/<style\b/.test(code.slice(span.start, span.end))) return undefined;
+  // The last style tag before the line, from the file's tags found once: an opening one, not closing itself.
+  const tags = styleTagsOf(code);
+  let [low, high] = [0, tags.length - 1];
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    if ((tags[middle]?.at ?? 0) < span.start) low = middle + 1;
+    else high = middle - 1;
+  }
+  const tag = tags[high];
+  return tag?.opens ? lineOf(code, tag.at) : undefined;
+}
+
+/** A file's Android style tags in order: where each is, and whether it opens a style with items (not `</style>`
+ * nor `<style … />`). */
+function styleTagsOf(code: string): { at: number; opens: boolean }[] {
+  const known = styleTags.get(code);
+  if (known) return known;
+  const tags = [...code.matchAll(/<\/style\s*>|<style\b[^<>]*>/g)].map((m) => ({
+    at: m.index,
+    opens: !m[0].startsWith("</") && !m[0].endsWith("/>"),
+  }));
+  styleTags.set(code, tags);
+  return tags;
+}
+const styleTags = new Map<string, { at: number; opens: boolean }[]>();
+
 /** How a map refers to an Android style: `@style/H1`, `R.style.H1_AppBar`. */
 const ANDROID_STYLE_REFERENCE = /^(?:@style\/|R\.style\.)/;
 
@@ -628,18 +681,22 @@ async function definitionAt(
   at: string,
   appearance?: "light" | "dark",
 ): Promise<Read<{ file: string; line: number; code: string; definition: Definition }>> {
-  const { file, line } = placeOf(at);
+  const { file, line: mapped } = placeOf(at);
   const text = await texts(file);
   if (text === undefined) return { kind: "outside-app", why: "the file isn't in the app's folder", at };
   const language = languageOf(file);
   if (!language) return { kind: "unread-file", why: "Designlane doesn't read this kind of file", at };
   const code = text;
-  const span = lineAt(code, line);
-  if (!span) return { kind: "no-line", why: `the file has no line ${line}`, at };
+  const given = lineAt(code, mapped);
+  if (!given) return { kind: "no-line", why: `the file has no line ${mapped}`, at };
   // An asset catalog's color is the entry opening at the line, not a name.
-  if (isAssetCatalog(file)) return { file, line, code, definition: { name: nameOf(reference), ...span } };
-  // An Android style is its whole resource name: `@style/H1.AppBar`, `R.style.H1_AppBar`.
+  if (isAssetCatalog(file))
+    return { file, line: mapped, code, definition: { name: nameOf(reference), ...given } };
+  // An Android style is its whole resource name: `@style/H1.AppBar`, `R.style.H1_AppBar`; one the map gives at one of
+  // its items' lines is the style opening above them.
   const isStyle = language === "xml" && ANDROID_STYLE_REFERENCE.test(reference);
+  const line = (isStyle && styleOpening(code, given)) || mapped;
+  const span = lineAt(code, line) ?? given;
   const style = isStyle ? androidStyleName(reference, code.slice(span.start, span.end)) : undefined;
   const names = isStyle ? [style ?? ""] : namesOf(reference).slice(-2).reverse();
   const onLine = definitionOnLine(code, line, language, names, appearance);
@@ -984,6 +1041,140 @@ function isDimension(code: string, definition: Definition): boolean {
 /** An Android module's folder, from one of its files: `core/ui` for `core/ui/src/main/res/values/dimens.xml`. */
 const moduleOf = (file: string) => /^(.*?)\/?src\/[^/]+\/res\//.exec(file)?.[1];
 
+/** An owner's member, the whole expression: `fonts.bold`, `theme.fonts['heading']`; not `fonts.bold + ' 2'`. */
+const MEMBER_NAME = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*|\[\s*(?:'[^'\n]+'|"[^"\n]+"|\d+)\s*\])+$/;
+
+/** A family name declared where Designlane doesn't read its string. */
+const UNREAD_FAMILY: { unread: true } = Object.freeze({ unread: true });
+
+/** The string a family's owner's member is, where the owner is declared: an object literal at the top level of the
+ * file (`const fonts = { bold: 'Lato' }`), or of the one it's imported from, read to the member, the owner declared
+ * once and only read in each. */
+async function familyThroughName(
+  code: Code,
+  file: string,
+  name: Found<string>,
+): Promise<{ file: string; code: string; value: Found<string> | { unread: true } } | undefined> {
+  // TypeScript reads the file as written: blanking its comments may damage code it would still parse.
+  const text = await code.originals(file);
+  const members = text === undefined ? undefined : memberAt(file, text, name);
+  if (text === undefined || !members) return undefined;
+  // Each name once per file while a map is read: many styles name the same family.
+  const key = JSON.stringify([file, ...members]);
+  if (familyNames.has(key)) return familyNames.get(key);
+  const found = await memberFrom(code, file, text, members);
+  familyNames.set(key, found);
+  return found;
+}
+
+/** A member's string from the file's own top level, or else the file its owner is imported from. */
+async function memberFrom(
+  code: Code,
+  file: string,
+  text: string,
+  members: string[],
+): Promise<{ file: string; code: string; value: Found<string> | { unread: true } } | undefined> {
+  const [owner = "", ...keys] = members;
+  const imported = importedName(file, text, owner);
+  // A file importing itself, or modules as it runs, may change its own owner under another name.
+  const mine = await importCounts(code, file, text);
+  if (!imported) {
+    if (!mine || mine.has(file)) return { file, code: text, value: UNREAD_FAMILY };
+    const own = memberString(file, text, members);
+    return own === undefined
+      ? undefined
+      : { file, code: text, value: own === "unread" ? UNREAD_FAMILY : own };
+  }
+  // Imported: bound once in this file (its import) and only read here too.
+  const source = memberString(file, text, members);
+  if (source !== undefined) return { file, code: text, value: UNREAD_FAMILY };
+  const target = await moduleFile(code, file, imported.module);
+  const from = target === undefined ? undefined : await code.originals(target);
+  const theirs =
+    target === undefined || from === undefined ? undefined : await importCounts(code, target, from);
+  const once =
+    target !== undefined &&
+    theirs !== undefined &&
+    !theirs.has(target) &&
+    // Nor one that imports from the using file, which may hand the owner back under another name.
+    !theirs.has(file) &&
+    (await importsFromOnce(code, file, text, target));
+  if (target === undefined || from === undefined || !once || !onlyReadIn(file, text, owner)) return undefined;
+  const value = memberString(
+    target,
+    from,
+    [imported.name, ...keys],
+    imported.name !== "default",
+    readsOf(file, text, owner),
+  );
+  return { file: target, code: from, value: value && value !== "unread" ? value : UNREAD_FAMILY };
+}
+
+/** Whether a file imports from the app's file `target` by one name only, however its module is spelled
+ * (`./fonts`, `./fonts.ts`), and not all of it (`* as all`): another name may change what this one reads. */
+async function importsFromOnce(code: Code, file: string, text: string, target: string): Promise<boolean> {
+  const counts = await importCounts(code, file, text);
+  return counts !== undefined && counts.get(target) === 1;
+}
+
+/** How often a file imports from each app file it imports from, by name, however the module's spelled; a file
+ * imported whole counts as many (`* as all`); none when the file imports modules as it runs. Found once per file. */
+async function importCounts(
+  code: Code,
+  file: string,
+  text: string,
+): Promise<Map<string, number> | undefined> {
+  if (importCountCache.has(file)) return importCountCache.get(file);
+  const imports = importsOf(file, text);
+  let counts: Map<string, number> | undefined;
+  if (imports && !imports.dynamic) {
+    counts = new Map();
+    // A relative import that names no one file (`./fonts` with `fonts.ts` and `fonts/index.ts`) may be the owner's.
+    let unresolved = false;
+    const counted = async (module: string, by: number) => {
+      const target = await moduleFile(code, file, module);
+      if (target) counts?.set(target, (counts.get(target) ?? 0) + by);
+      else if (module.startsWith(".")) unresolved = true;
+    };
+    for (const { module } of imports.named.values()) await counted(module, 1);
+    for (const module of imports.whole) await counted(module, Number.POSITIVE_INFINITY);
+    if (unresolved) counts = undefined;
+  }
+  importCountCache.set(file, counts);
+  return counts;
+}
+const importCountCache = new Map<string, Map<string, number> | undefined>();
+
+/** The app's file a relative import's module names: `./fonts` as `fonts.ts`, `fonts/index.ts`…; none for a package. */
+async function moduleFile(code: Code, file: string, module: string): Promise<string | undefined> {
+  if (!module.startsWith(".")) return undefined;
+  const base = path.posix.join(path.posix.dirname(file), module);
+  appFiles ??= new Set(await code.files());
+  const files = appFiles;
+  // A script's path names itself or its TypeScript source (`./fonts.js` is `fonts.ts`), as TypeScript resolves it,
+  // never with another ending added; with two of them in the app, which is meant isn't told.
+  const script = /\.(?:jsx?|mjs|cjs)$/.exec(base);
+  if (script) {
+    const stem = base.slice(0, script.index);
+    const found = [base, ...(TYPESCRIPT_SOURCES[script[0]] ?? []).map((ending) => stem + ending)].filter(
+      (f) => files.has(f),
+    );
+    return found.length === 1 ? found[0] : undefined;
+  }
+  // Likewise one file for a path without its ending: not both `fonts.ts` and `fonts/index.ts`.
+  const found = IMPORT_ENDINGS.map((ending) => base + ending).filter((candidate) => files.has(candidate));
+  return found.length === 1 ? found[0] : undefined;
+}
+let appFiles: Set<string> | undefined;
+/** The TypeScript sources a script's extension stands for: `.mjs` is `.mts`, not `.ts`. */
+const TYPESCRIPT_SOURCES: Record<string, string[]> = {
+  ".js": [".ts", ".tsx"],
+  ".jsx": [".tsx"],
+  ".mjs": [".mts"],
+  ".cjs": [".cts"],
+};
+const familyNames = new Map<string, Awaited<ReturnType<typeof familyThroughName>>>();
+
 /** How many names a size is followed through: `fontScale.finePrint` to `variables.fontSizeExtraSmall` to `9`. */
 const MAX_NAMES = 3;
 
@@ -1073,10 +1264,14 @@ async function definedOnce<T>(
   const word = new RegExp(`(?<![\\w$])${escapedName(name)}(?![\\w$])`, "g");
   const definedIn = async (other: string) => {
     const text = await code.texts(other);
-    if (!text?.includes(name)) return [];
-    const at = [...text.matchAll(word)].map((m) => m.index ?? 0);
-    const lines = lineNumbers(text, at);
-    const opens = openBrackets(text, at);
+    // A file that doesn't write the name: by its words for an identifier, else by its text (`10pt`).
+    if (!text || !(IDENTIFIER.test(name) ? wordsOf(text).has(name) : text.includes(name))) return [];
+    // Where it's written: from the file's words for an identifier, else by its text.
+    const at = IDENTIFIER.test(name)
+      ? (wordsOf(text).get(name) ?? [])
+      : [...text.matchAll(word)].map((m) => m.index ?? 0);
+    const lines = at.map((offset) => lineOf(text, offset));
+    const opens = at.map((offset) => bracketsOpenAt(text, offset));
     return at.flatMap((offset, i) => {
       if (!ownedBy(text, opens[i] ?? [], chain)) return [];
       return definitionsAt(text, lines[i] ?? 1, language).flatMap((d) => {
@@ -1131,7 +1326,10 @@ async function importOf(
     ).exec(text);
   if (!statement) return undefined;
   const isDefault = new RegExp(`^import\\s+(?:type\\s+)?${n}\\s*(?:,|from\\b)`).test(statement[0]);
-  const isNamed = new RegExp(`\\{[^}]*(?<![\\w$])${n}(?![\\w$])(?!\\s+as\\b)[^}]*\\}`).test(statement[0]);
+  // Imported by its own name, not an alias's (`{ actual as fonts }`) nor under another (`{ fonts as other }`).
+  const isNamed = new RegExp(`\\{[^}]*(?<![\\w$])(?<!\\bas\\s+)${n}(?![\\w$])(?!\\s+as\\b)[^}]*\\}`).test(
+    statement[0],
+  );
   const from = statement[2] ?? "";
   if ((!isDefault && !isNamed) || !from.startsWith(".")) return null;
   const base = path.posix.join(path.posix.dirname(file), from);
@@ -1146,7 +1344,27 @@ const IN_IMPORT = "(?:(?!\\bimport\\b)[^;])";
 /** The files an import's path may name, by what's written after it. */
 const IMPORT_ENDINGS = ["", ".ts", ".tsx", ".js", ".jsx", "/index.ts", "/index.tsx", "/index.js"];
 
-const escapedName = (name: string) => name.replace(/\$/g, "\\$");
+/** An identifier, which a file's words tell whether it writes. */
+const IDENTIFIER = /^[A-Za-z_$][\w$]*$/;
+
+/** The identifiers written in a file, each with where it's written, found once while a map is read: which files a
+ * name may be defined in, and where. */
+function wordsOf(text: string): Map<string, number[]> {
+  const known = fileWords.get(text);
+  if (known) return known;
+  const words = new Map<string, number[]>();
+  for (const m of text.matchAll(/[A-Za-z_$][\w$]*/g)) {
+    const at = words.get(m[0]);
+    if (at) at.push(m.index);
+    else words.set(m[0], [m.index]);
+  }
+  fileWords.set(text, words);
+  return words;
+}
+const fileWords = new Map<string, Map<string, number[]>>();
+
+/** A name written into a pattern as itself, whatever it holds: `fonts['[']`'s `[` too. */
+const escapedName = (name: string) => name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 /** The line `at` is on, from the file's line starts. */
 function lineOf(code: string, at: number): number {
   const starts = lineStartsOf(code);
@@ -1212,7 +1430,7 @@ async function textStyleAt(
   const written = textStyleValue(at.file, at.code, at.definition);
   const parts: [StylePart, Part][] = [];
   if (style.size !== undefined) parts.push(["size", await sizePart(code, at, written, style.size)]);
-  if (style.family) parts.push(["family", familyPart(at, written, style.family)]);
+  if (style.family) parts.push(["family", await familyPart(code, at, written, style.family)]);
   if (style.weight) parts.push(["weight", weightPart(at, written, style.weight)]);
   const failures = parts.flatMap(([, part]) => (isFailure(part) ? [part] : []));
   const wrong = failures.find((part) => !part.unread);
@@ -1266,7 +1484,7 @@ async function sizePart(code: Code, at: StyleAt, written: TextStyleValue, wanted
   return { fontSize: size.location };
 }
 
-function familyPart(at: StyleAt, written: TextStyleValue, wanted: string): Part {
+async function familyPart(code: Code, at: StyleAt, written: TextStyleValue, wanted: string): Promise<Part> {
   const family = written.family;
   if (PLATFORM_FONT.test(wanted)) {
     // The platform's font is one no name is written for (`.system(size: 17)`): one that is, isn't it.
@@ -1294,6 +1512,18 @@ function familyPart(at: StyleAt, written: TextStyleValue, wanted: string): Part 
     if (!kind)
       return { kind: "other-value", why: `its family there is ${family.value}, not ${wanted}`, at: "" };
     return { fontFamily: locationOf(at.file, at.code, { ...family, kind }) };
+  }
+  // A JavaScript family written as an owner's name (`fontFamily: fonts.bold`) is the string that name is defined as,
+  // that family whole: a font's file name (`Lato-Bold`) gives a weight too, which isn't checked through a name.
+  if (languageOf(at.file) === "js") {
+    const named = MEMBER_NAME.test(family.value) ? await familyThroughName(code, at.file, family) : undefined;
+    if (!named || "unread" in named.value) return notWritten(true);
+    const value = named.value.value;
+    if (value.toLowerCase().startsWith(`${name}-`)) return notWritten(true);
+    if (value.toLowerCase() !== name)
+      return { kind: "other-value", why: `${family.value} is ${value} there, not ${wanted}`, at: "" };
+    const location = locationOf(named.file, named.code, { ...named.value, kind: "literal" });
+    return { fontFamily: { ...location, via: [spanOf(at.file, at.code, family)] } };
   }
   // Compose's font is a resource the family names: `FontFamily(Font(R.font.inter_variable))` for Inter.
   const font = fontOf(at.code, family);
