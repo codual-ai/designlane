@@ -38,9 +38,11 @@ export const nameOf = (reference: string) => namesOf(reference).at(-1) ?? refere
 /** A reference's names, a bracket's string or number as one: `textSizes['10pt']` is `textSizes`, `10pt`;
  * `space[1]` is `space`, `1`. */
 export const namesOf = (reference: string) =>
-  [...reference.matchAll(/\[\s*["']([^"']+)["']\s*\]|\[\s*(\d+(?:\.\d+)?)\s*\]|[A-Za-z_$][\w$-]*/g)].map(
-    (m) => m[1] ?? m[2] ?? m[0],
-  );
+  [
+    ...reference.matchAll(
+      /\[\s*["']([^"']+)["']\s*\]|\[\s*(\d+(?:\.\d+)?)\s*\]|[A-Za-z_$][\w$-]*|\d+(?:\.\d+)?/g,
+    ),
+  ].map((m) => m[1] ?? m[2] ?? m[0]);
 
 /** Whether a name may be a nested key's path joined with dashes: `gray-50`, not `-x` or `--brand`. */
 const isDashedPath = (name: string) => /^[A-Za-z_$][\w$]*(?:-[\w$]+)+$/.test(name);

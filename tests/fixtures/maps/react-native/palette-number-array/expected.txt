@@ -1,0 +1,1 @@
+refused    colors.purple.0 (no-color)
