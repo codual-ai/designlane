@@ -13,6 +13,7 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 ### Changed
 
+- `layoutOf` and `screenParts` read Compose's `FilledIconToggleButton` as a button (#40, @techkayacodes).
 - Checking an agent's map reads more of how apps write their text styles: a name in another case (`h1` for `H1`), a
   Swift case whose value is returned on the line below it, an Android style the map gives at one of its items' lines,
   and a JavaScript family written as an owner's member (`fontFamily: fonts.bold`), read through TypeScript's parser
