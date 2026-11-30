@@ -4,6 +4,7 @@ import { applyMap } from "../../src/scan/agent-map.js";
 import { scanRepo } from "../../src/scan/index.js";
 import { isMap } from "../../src/scan/map/schema.js";
 import type { ValueLocation } from "../../src/scan/types.js";
+import { speedIt } from "../helpers/speed.js";
 import { tempDir } from "../helpers/temp.js";
 
 /** The map read against an app of `files`. */
@@ -2308,7 +2309,7 @@ describe("agent map: a color by its asset's generated symbol", () => {
 });
 
 describe("agent map: many keys in a TypeScript file", () => {
-  it("speed: tells each from a type quickly", async () => {
+  speedIt("tells each from a type quickly", async () => {
     const count = 6000;
     const lines = Array.from({ length: count }, (_, i) => `export const s${i} = [0, ${i}];`);
     const spacing = Object.fromEntries(
@@ -2322,7 +2323,7 @@ describe("agent map: many keys in a TypeScript file", () => {
 });
 
 describe("agent map: many styles naming one family", () => {
-  it("speed: follows the family's name once", async () => {
+  speedIt("follows the family's name once", async () => {
     const count = 3000;
     const files = {
       ...APPS.js.files([
@@ -2342,7 +2343,7 @@ describe("agent map: many styles naming one family", () => {
 });
 
 describe("agent map: many styles naming different families", () => {
-  it("speed: looks for each name only in the files that write it", async () => {
+  speedIt("looks for each name only in the files that write it", async () => {
     const count = 3000;
     const files = {
       ...APPS.js.files([
@@ -2365,27 +2366,30 @@ describe("agent map: many styles naming different families", () => {
 });
 
 describe("agent map: palette cases at scale", () => {
-  it("speed: reads thousands of cases after thousands of other scopes quickly, in files taken in turn", async () => {
-    const { colorValue } = await import("../../src/scan/map/read-colors.js");
-    const count = 4000;
-    const code = [
-      ...Array.from({ length: count }, (_, i) => `struct S${i} { let a = 1 }`),
-      "enum ColorStudio: String {",
-      ...Array.from({ length: count }, (_, i) => `  case c${i} = "abcdef"`),
-      "}",
-    ].join("\n");
-    const spansOf = (text: string) =>
-      [...text.matchAll(/"abcdef"/g)].map((m) => ({ start: m.index, end: m.index + 8 }));
-    // Entries alternate between two files.
-    const other = code.replace("ColorStudio", "OtherColors");
-    const [spans, otherSpans] = [spansOf(code), spansOf(other)];
-    const started = performance.now();
-    spans.forEach((span, i) => {
-      expect(colorValue("App/Theme.swift", code, span, "light")).toBeDefined();
-      expect(colorValue("App/Other.swift", other, otherSpans[i] ?? span, "light")).toBeDefined();
-    });
-    expect(performance.now() - started).toBeLessThan(2000);
-  });
+  speedIt(
+    "reads thousands of cases after thousands of other scopes quickly, in files taken in turn",
+    async () => {
+      const { colorValue } = await import("../../src/scan/map/read-colors.js");
+      const count = 4000;
+      const code = [
+        ...Array.from({ length: count }, (_, i) => `struct S${i} { let a = 1 }`),
+        "enum ColorStudio: String {",
+        ...Array.from({ length: count }, (_, i) => `  case c${i} = "abcdef"`),
+        "}",
+      ].join("\n");
+      const spansOf = (text: string) =>
+        [...text.matchAll(/"abcdef"/g)].map((m) => ({ start: m.index, end: m.index + 8 }));
+      // Entries alternate between two files.
+      const other = code.replace("ColorStudio", "OtherColors");
+      const [spans, otherSpans] = [spansOf(code), spansOf(other)];
+      const started = performance.now();
+      spans.forEach((span, i) => {
+        expect(colorValue("App/Theme.swift", code, span, "light")).toBeDefined();
+        expect(colorValue("App/Other.swift", other, otherSpans[i] ?? span, "light")).toBeDefined();
+      });
+      expect(performance.now() - started).toBeLessThan(2000);
+    },
+  );
 });
 
 describe("agent map: what a text style built on another doesn't write", () => {
@@ -2518,7 +2522,7 @@ describe("agent map: where a value is written", () => {
 });
 
 describe("agent map: many entries in one file", () => {
-  it("speed: finds each value's line quickly", async () => {
+  speedIt("finds each value's line quickly", async () => {
     const count = 15000;
     const lines = [
       "enum P {",
@@ -2817,13 +2821,6 @@ describe("agent map: an array's element", () => {
       });
       expect(missing.reading.unconfirmed.map((u) => u.reference)).toEqual(["space[1]"]);
     }
-    const started = performance.now();
-    const commented = await read(
-      APPS.js.files([`export const spacing = { 1: 4 } /* ${" ".repeat(64000)} */ + other;`]),
-      { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } } },
-    );
-    expect(commented.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
-    expect(performance.now() - started).toBeLessThan(3000);
     const destructured = await read(
       APPS.js.files([
         "const supplied = { spacing: { 1: 8 } };",
@@ -2937,6 +2934,16 @@ describe("agent map: an array's element", () => {
       spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } },
     });
     expect(keyed.reading.unconfirmed).toEqual([]);
+  });
+
+  speedIt("reads a numeric key past a long comment quickly", async () => {
+    const started = performance.now();
+    const commented = await read(
+      APPS.js.files([`export const spacing = { 1: 4 } /* ${" ".repeat(64000)} */ + other;`]),
+      { spacing: { "spacing[1]": { value: 4, at: "src/theme.ts:2" } } },
+    );
+    expect(commented.reading.unconfirmed.map((u) => u.reference)).toEqual(["spacing[1]"]);
+    expect(performance.now() - started).toBeLessThan(3000);
   });
 
   it("checks a fractional key's object too, and a ternary's branch isn't one", async () => {
@@ -3247,7 +3254,7 @@ describe("agent map: Android dimensions and arrays", () => {
     expect(custom.reading.unconfirmed.map((u) => u.kind)).toEqual(["other-value"]);
   });
 
-  it("leaves a style's parts unread for an item it can't read, and reads spaced items quickly", async () => {
+  it("leaves a style's parts unread for an item it can't read", async () => {
     const map = {
       textStyles: {
         "@style/Title": { size: 22, family: "system", at: "app/src/main/res/values/styles.xml:2" },
@@ -3288,6 +3295,14 @@ describe("agent map: Android dimensions and arrays", () => {
       );
       expect(weighted.reading.unconfirmed.map((u) => u.kind)).toEqual(["no-weight"]);
     }
+  });
+
+  speedIt("reads a style item padded with long runs of spaces quickly", async () => {
+    const map = {
+      textStyles: {
+        "@style/Title": { size: 22, family: "system", at: "app/src/main/res/values/styles.xml:2" },
+      },
+    };
     const started = performance.now();
     await read(
       files([
@@ -3768,7 +3783,7 @@ describe("agent map: text styles written in more ways", () => {
     }
   });
 
-  it("speed: finds many families in one long expression quickly", async () => {
+  speedIt("finds many families in one long expression quickly", async () => {
     const count = 4000;
     // One expression over many lines, each term on its own, built as a deep tree of `+`.
     const terms = Array.from({ length: count }, (_, i) => `  { s${i}: { fontFamily: fonts.regular } } +`);
@@ -3798,7 +3813,7 @@ describe("agent map: text styles written in more ways", () => {
     expect(reading.unconfirmed.map((u) => u.reference)).toEqual(["a"]);
   });
 
-  it("speed: finds the style a line is in quickly, past thousands of styles", async () => {
+  speedIt("finds the style a line is in quickly, past thousands of styles", async () => {
     const count = 8000;
     const files = {
       "app/src/main/java/a/Main.kt":
@@ -3820,7 +3835,7 @@ describe("agent map: text styles written in more ways", () => {
     expect(performance.now() - started).toBeLessThan(4000);
   });
 
-  it("speed: reads a file of unterminated style tags quickly", async () => {
+  speedIt("reads a file of unterminated style tags quickly", async () => {
     const files = {
       "app/src/main/java/a/Main.kt":
         'import androidx.compose.runtime.Composable\n@Composable fun S() { Text("a") }',
@@ -3833,7 +3848,7 @@ describe("agent map: text styles written in more ways", () => {
     expect(performance.now() - started).toBeLessThan(4000);
   });
 
-  it("speed: reads a long expression of an owner's members quickly", async () => {
+  speedIt("reads a long expression of an owner's members quickly", async () => {
     const terms = Array(8000).fill("fonts.regular").join(" + ");
     const files = APPS.js.files([
       "const fonts = { regular: 'Lato' };",

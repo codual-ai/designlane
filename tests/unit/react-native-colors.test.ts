@@ -569,12 +569,15 @@ describe("Tailwind colours, read carefully", () => {
 });
 
 describe("colour values", () => {
-  it("reads hex, rgb, hsl and oklch, comma- or space-separated, and refuses the rest quickly", () => {
+  it("reads hex, rgb, hsl and oklch, comma- or space-separated, and refuses the rest", () => {
     expect(colorOf("hsl(-120, 100%, 50%)")).toBe("#0000ff");
     expect(colorOf("rgba(0, 0, 0, 50%)")).toBe("#00000080");
     expect(colorOf("rgb(255 0 0 / 0.5)")).toBe("#ff000080");
     expect(colorOf("white")).toBeUndefined();
     expect(colorOf("white", true)).toBe("#ffffff");
+  });
+
+  speedIt("refuses a color padded with long runs of spaces quickly", () => {
     const started = performance.now();
     expect(colorOf(`rgb(1${" ".repeat(4000)}2${" ".repeat(4000)}3${" ".repeat(4000)}x`)).toBeUndefined();
     expect(performance.now() - started).toBeLessThan(100);

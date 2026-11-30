@@ -211,6 +211,10 @@ describe("blanking ranges", () => {
         [3, 5],
       ]),
     ).toBe("  \n   f");
+  });
+
+  speedIt("blanks thousands of nested ranges quickly", async () => {
+    const { blankRanges } = await import("../../src/frameworks/source-text.js");
     const nested = Array.from({ length: 20_000 }, (_, i): [number, number] => [i, 200_000 - i]);
     const started = performance.now();
     blankRanges("x".repeat(200_000), nested);

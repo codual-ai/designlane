@@ -5,6 +5,7 @@ import { AGENT_PROMPT } from "../../src/cli/agent-prompt.js";
 import { run } from "../../src/cli/run.js";
 import { mergeAgentTokens } from "../../src/scan/agent-tokens.js";
 import { scanRepo } from "../../src/scan/index.js";
+import { speedIt } from "../helpers/speed.js";
 import { tempDir } from "../helpers/temp.js";
 
 const RN = 'import { View } from "react-native";\n';
@@ -143,7 +144,7 @@ describe("a coding agent's reading", () => {
     expect([added, dropped]).toEqual([1, ["ghost"]]);
   });
 
-  it("speed: reads a file of long runs of numbers quickly", async () => {
+  speedIt("reads a file of long runs of numbers quickly", async () => {
     const files = { ...APP, "src/noise.ts": `export const n = [${"0, ".repeat(100_000)}1];` };
     const started = performance.now();
     await merged({ colors: { "palette.glow": { light: "#3366e6" } } }, files);
