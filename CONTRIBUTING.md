@@ -75,6 +75,7 @@ needs a case it must still refuse.
 | Folder | What it does |
 | --- | --- |
 | `src/scan` | Finds the app's frameworks, screens and tokens, and checks a coding agent's map (`agent-map.ts`). |
+| `src/scan/map` | The map's checks, one file per job: `read-*.ts` read what the code writes (colors, numbers, text styles, definitions), and `check-*.ts` check the map's entries against them. Each file says what it does at its top. |
 | `src/frameworks` | One reader per framework: SwiftUI (`swift*`), Jetpack Compose (`compose*`, `kotlin*`), React Native (`rn*`, `js*`). Tokens, scales and screens are read here. |
 | `src/read` | The read API (`readApp`): a screen's layout, parts, strings and tokens, and `layoutIssues`. |
 | `src/catalog` | Each component's declaration, parameters and uses, for `catalog.html` and the agent map's components. |
@@ -105,7 +106,8 @@ Common fixes:
   kind it is, and a test of a screen using it.
 - **A token it misses or reads wrong**: the framework's reader in `src/frameworks`, with a test in that framework's
   test file.
-- **A coding agent's map entry it refuses wrongly**: `src/scan/map-values.ts` and `src/scan/agent-map.ts`. Move its
+- **A coding agent's map entry it refuses wrongly**: the file in `src/scan/map/` for its kind (`read-colors.ts`,
+  `check-text-styles.ts`, …). Move its
   case out of `tests/fixtures/maps/needs-fix/`, add a case it must still refuse, and a test in
   `tests/unit/agent-map.test.ts` for anything a case can't show.
 

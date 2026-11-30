@@ -4,17 +4,12 @@ import { parseArgs } from "node:util";
 import { confirmComponents } from "../catalog/map-components.js";
 import { readSources } from "../catalog/sources.js";
 import { writeOutputs } from "../output/write.js";
-import {
-  applyMap,
-  isMap,
-  UNCONFIRMED_KINDS,
-  type Unconfirmed,
-  type UnconfirmedKind,
-} from "../scan/agent-map.js";
+import { applyMap } from "../scan/agent-map.js";
 import { mergeAgentTokens } from "../scan/agent-tokens.js";
 import { plural } from "../scan/counting.js";
 import { isFolder, readGaps } from "../scan/files.js";
 import { scanRepo } from "../scan/index.js";
+import { isMap, UNCONFIRMED_KINDS, type Unconfirmed, type UnconfirmedKind } from "../scan/map/schema.js";
 import { scanNotes } from "../scan/notes.js";
 import { FRAMEWORK_NAMES, type ScanResult, SUPPORTED_FRAMEWORKS } from "../scan/types.js";
 import { AGENT_PROMPT, CHECK_FILE } from "./agent-prompt.js";

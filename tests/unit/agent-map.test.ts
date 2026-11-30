@@ -1,7 +1,8 @@
 import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
-import { applyMap, isMap } from "../../src/scan/agent-map.js";
+import { applyMap } from "../../src/scan/agent-map.js";
 import { scanRepo } from "../../src/scan/index.js";
+import { isMap } from "../../src/scan/map/schema.js";
 import type { ValueLocation } from "../../src/scan/types.js";
 import { tempDir } from "../helpers/temp.js";
 
@@ -454,7 +455,7 @@ describe("designlane --from-agent with a map", () => {
   });
 
   it("lists every kind of reason with words of its own", async () => {
-    const { UNCONFIRMED_KINDS } = await import("../../src/scan/agent-map.js");
+    const { UNCONFIRMED_KINDS } = await import("../../src/scan/map/schema.js");
     const words = Object.values(UNCONFIRMED_KINDS);
     expect(new Set(words).size).toBe(words.length);
   });
@@ -2365,7 +2366,7 @@ describe("agent map: many styles naming different families", () => {
 
 describe("agent map: palette cases at scale", () => {
   it("speed: reads thousands of cases after thousands of other scopes quickly, in files taken in turn", async () => {
-    const { colorValue } = await import("../../src/scan/map-values.js");
+    const { colorValue } = await import("../../src/scan/map/read-colors.js");
     const count = 4000;
     const code = [
       ...Array.from({ length: count }, (_, i) => `struct S${i} { let a = 1 }`),
@@ -2900,7 +2901,7 @@ describe("agent map: an array's element", () => {
     );
     expect(deep.reading.unconfirmed).toEqual([]);
     // Syntax nested past TypeScript's stack: nothing in the file is read as a value, rather than the check failing.
-    const { outsideValues } = await import("../../src/scan/map-values.js");
+    const { outsideValues } = await import("../../src/scan/map/read-js-source.js");
     const deeplyNested = `const x = ${"(".repeat(5000)}0${")".repeat(5000)};\nconst spacing = [0, 4];`;
     expect(outsideValues("src/theme.ts", deeplyNested, deeplyNested.indexOf("[0, 4]"))).toBe(true);
     const jsx = await read(
@@ -3694,7 +3695,7 @@ describe("agent map: text styles written in more ways", () => {
       expect(twice.reading.unconfirmed.map((u) => u.reference)).toEqual(["s"]);
     }
     // A chain thousands of members long is read in a loop, not one call per member.
-    const { memberAt } = await import("../../src/scan/map-values.js");
+    const { memberAt } = await import("../../src/scan/map/read-js-source.js");
     const chain = `other${".a".repeat(16000)}`;
     const code = `const noise = ${chain};`;
     const start = code.indexOf("other");

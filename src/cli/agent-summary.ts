@@ -3,7 +3,7 @@
 
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
-import { UNCONFIRMED_KINDS } from "../scan/agent-map.js";
+import { UNCONFIRMED_KINDS } from "../scan/map/schema.js";
 
 /** How many entries the summary lists; the check file has them all. */
 const MAX_ROWS = 50;

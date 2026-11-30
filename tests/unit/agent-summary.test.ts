@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { AGENT_PROMPT, CHECK_FILE } from "../../src/cli/agent-prompt.js";
 import { checkSummary } from "../../src/cli/agent-summary.js";
-import { AgentMapSchema } from "../../src/scan/agent-map.js";
+import { AgentMapSchema } from "../../src/scan/map/schema.js";
 
 const entry = (reference: string, why: string) => ({
   reference,

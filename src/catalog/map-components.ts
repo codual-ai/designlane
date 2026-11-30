@@ -4,7 +4,7 @@
  * the design system's, with the map's category; what isn't is left out, saying where and why.
  */
 
-import { type MapComponent, type MapReading, placeOf, type Unconfirmed } from "../scan/agent-map.js";
+import { type MapComponent, type MapReading, placeOf, type Unconfirmed } from "../scan/map/schema.js";
 import type { Category, ScreenRef } from "../scan/types.js";
 import { readerOf } from "./components.js";
 import { type ComponentReader, lineIndex } from "./reader.js";

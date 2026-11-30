@@ -9,8 +9,9 @@ import { readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { describe, expect, it } from "vitest";
 import type { z } from "zod";
-import { AgentMapSchema, applyMap } from "../../src/scan/agent-map.js";
+import { applyMap } from "../../src/scan/agent-map.js";
 import { scanRepo } from "../../src/scan/index.js";
+import { AgentMapSchema } from "../../src/scan/map/schema.js";
 import type { TypeStyle } from "../../src/scan/types.js";
 import {
   appOf,
