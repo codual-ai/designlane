@@ -90,6 +90,27 @@ In Figma, the plugin lists what's new, what changed and what the code no longer 
 until you press Apply; then your variables and text styles update in place, and a page in the file shows the design
 system as swatches and type samples.
 
+## How accurate it is
+
+We measured Designlane on 100+ open-source apps. A coding agent
+mapped each app's design system, and Designlane checked the map against the code:
+
+| | Real tokens found | Of what it lists, real tokens |
+|---|---|---|
+| Colors | 80% | 99% |
+| Text styles | 69% | 91% |
+| Spacing | 83% | 92% |
+| Corner radii | 80% | 95% |
+
+Without an agent, Designlane's own reading finds 66% of colors (92% right), 68% of text styles (59%), 33% of spacing
+(59%) and 28% of corner radii (72%). Letting an agent map the design system
+([below](#let-your-coding-agent-map-the-design-system)) is what closes the gap.
+
+How we measured: Designlane and the agent each put forward the values they took for tokens, and an AI model judged
+a sample of about 10,500 of them against [what counts as a token](docs/how-we-check.md). On a sample it judged twice,
+its two answers agreed 96% of the time. The numbers are estimates from samples, not yet checked by hand, and a real
+token that neither found isn't counted, so the true share found may be lower.
+
 ## What it does
 
 | Capability | What you get |
@@ -365,7 +386,7 @@ Something you'd like Designlane to read, or a screen it reads wrong?
 
 ## Status
 
-Version 0.6. Designlane reads SwiftUI, Jetpack Compose and React Native apps, syncs to Figma, and turns changes made
+Designlane reads SwiftUI, Jetpack Compose and React Native apps, syncs to Figma, and turns changes made
 in Figma into pull requests. Feedback and issues are welcome.
 
 ## License
