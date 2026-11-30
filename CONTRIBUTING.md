@@ -72,6 +72,8 @@ needs a case it must still refuse.
 
 ## Where things are
 
+[docs/how-it-works.md](docs/how-it-works.md) explains how the pieces fit together, step by step. In short:
+
 | Folder | What it does |
 | --- | --- |
 | `src/scan` | Finds the app's frameworks, screens and tokens, and checks a coding agent's map (`agent-map.ts`). |
