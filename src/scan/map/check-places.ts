@@ -16,7 +16,9 @@ import {
   keyHolding,
   namedBefore,
   ownerHolding,
+  tailwindFontSizeKey,  
 } from "./read-definitions.js";
+import { arrayElement } from "./read-numbers.js";
 import { outsideValues } from "./read-js-source.js";
 import { placeOf, type UnconfirmedKind } from "./schema.js";
 
@@ -43,6 +45,14 @@ export const namesOf = (reference: string) =>
       /\[\s*["']([^"']+)["']\s*\]|\[\s*(\d+(?:\.\d+)?)\s*\]|[A-Za-z_$][\w$-]*|\d+(?:\.\d+)?/g,
     ),
   ].map((m) => m[1] ?? m[2] ?? m[0]);
+
+
+/** A font size written as a pair read as its first item, the size. */
+function firstFontSizeItem(code: string, reference: string, definition: Definition): Definition {
+  if (tailwindFontSizeKey(nameOf(reference)) === undefined) return definition;
+  const first = arrayElement(code, definition, 0);
+  return first ? { ...definition, ...first } : definition;
+}
 
 /** Whether a name may be a nested key's path joined with dashes: `gray-50`, not `-x` or `--brand`. */
 const isDashedPath = (name: string) => /^[A-Za-z_$][\w$]*(?:-[\w$]+)+$/.test(name);
@@ -145,7 +155,7 @@ export async function definitionAt(
   const names = isStyle ? [style ?? ""] : namesOf(reference).slice(-2).reverse();
   const onLine = definitionOnLine(code, line, language, names, appearance);
   // In an object, a dashed name that isn't on the line whole is only its path's key: not any `50` for `blue-50`.
-  const whole = onLine?.name.replace(/^--/, "") === names[0];
+  const whole = onLine?.name.replace(/^--/, "") === names[0] || onLine?.name === tailwindFontSizeKey(names[0] ?? "");
   const isPath = (language === "js" || language === "json") && isDashedPath(nameOf(reference));
   const dashed =
     isStyle || whole || !isPath ? undefined : dashedKey(file, code, line, language, reference, appearance);
@@ -153,10 +163,10 @@ export async function definitionAt(
   // A style is only the one of its exact name: not `TitleLarge` for `Title`.
   const definition = isStyle && found?.name !== style ? undefined : found;
   // JSON is only data, so its key is the name: no `primaryDisabled` for `colors.primary`.
-  const named = language !== "json" || dashed !== undefined || names.includes(definition?.name ?? "");
+  const named = language !== "json" || dashed !== undefined || names.includes(definition?.name ?? "") || definition?.name === tailwindFontSizeKey(names[0] ?? "");
   if (!definition || !named || !keyOfOwner(file, code, language, reference, definition))
     return { kind: "no-definition", why: `no ${nameOf(reference)} is defined there`, at };
-  return { file, line, code, definition };
+  return { file, line, code, definition: firstFontSizeItem(code, reference, definition) };
 }
 
 /** Whether a JavaScript or JSON key the reference gives in brackets (`spacing[1]`, `textSizes['10pt']`) is one of
