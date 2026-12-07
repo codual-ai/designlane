@@ -1,0 +1,13 @@
+{
+  "colors": {},
+  "textStyles": {
+    "text-3xl": {
+      "size": 30,
+      "at": "tailwind.config.js:6"
+    }
+  },
+  "spacing": {},
+  "radii": {},
+  "themes": {},
+  "components": {}
+}

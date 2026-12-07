@@ -21,6 +21,10 @@ import {
   valueAfter,
   withoutStrings,
 } from "./code-text.js";
+/** The font-size key a Tailwind class names (base for text-base). */
+export function tailwindFontSizeKey(name: string): string | undefined {
+  return name.startsWith("text-") && name.length > 5 ? name.slice(5) : undefined;
+}
 
 /** A name a line defines, and where the value it's given is written. */
 export interface Definition extends Span {
@@ -202,7 +206,9 @@ export function definitionOnLine(
   if (!span) return undefined;
   const own = definitionsAt(code, line, language);
   for (const name of names) {
-    const named = own.filter((d) => d.name === name || d.name.replace(/^--/, "") === name);
+    const named = own.filter(
+      (d) => d.name === name || d.name.replace(/^--/, "") === name || d.name === tailwindFontSizeKey(name),
+    );
     // Two of the name on one line (`light: { text: … }, dark: { text: … }`): which one is meant can't be told.
     if (named.length > 0) return named.length === 1 ? named[0] : undefined;
   }
