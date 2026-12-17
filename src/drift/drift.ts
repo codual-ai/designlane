@@ -42,6 +42,15 @@ export interface ScaleDrift {
   uses: Location[];
 }
 
+/** A spacing or corner value the UI code writes in place, and everywhere it's written. Values over 64 are layout
+ * sizes and pill shapes, not spacing or corners, so they're left out. */
+export interface WrittenSize {
+  framework: FrameworkId;
+  kind: ScaleKind;
+  value: number;
+  uses: Location[];
+}
+
 /** A text style written in place with the same font, size and weight as one the code names. */
 export interface TypeDrift {
   framework: FrameworkId;
@@ -53,6 +62,8 @@ export interface TypeDrift {
 export interface DriftReport {
   colors: ColorDrift[];
   scale: ScaleDrift[];
+  /** Every spacing and corner value written in place, so a tool can show the scale the code uses, and judge it. */
+  written: WrittenSize[];
   typeStyles: TypeDrift[];
   duplicates: DuplicatePair[];
 }
@@ -101,6 +112,19 @@ function* located(file: UiFile, pattern: RegExp) {
   }
 }
 
+/** Every match of `pattern` that is code from end to end. One reaching into a comment, string or preview, as a call
+ * with a comment inside it can, is skipped rather than read wrongly, and the search goes on from just after where it
+ * started, so it can't swallow real code that follows. `pattern` must be global. */
+function* wholeInCode(file: UiFile, pattern: RegExp) {
+  const search = new RegExp(pattern.source, pattern.flags);
+  for (let m = search.exec(file.text); m !== null; m = search.exec(file.text)) {
+    const start = m.index;
+    if (file.code.slice(start, start + m[0].length) === m[0])
+      yield { m, at: { file: file.rel, line: file.lineAt(start) } };
+    else search.lastIndex = start + 1;
+  }
+}
+
 function colorDrift(f: FrameworkScan, files: UiFile[]): ColorDrift[] {
   const tokens = keyedColors(f.tokens.colors);
   const byValue = new Map<string, ColorDrift>();
@@ -131,25 +155,39 @@ function colorDrift(f: FrameworkScan, files: UiFile[]): ColorDrift[] {
   );
 }
 
-function scaleDrift(f: FrameworkScan, files: UiFile[]): ScaleDrift[] {
-  const out: ScaleDrift[] = [];
+/** Every spacing and corner value the framework's UI files write in place, by kind, smallest first. */
+function writtenSizes(f: FrameworkScan, files: UiFile[]): WrittenSize[] {
+  const out: WrittenSize[] = [];
   for (const { kind, pattern } of SCALE_LITERALS[f.framework]) {
     const uses = new Map<number, Location[]>();
     for (const file of files)
-      for (const { m, at } of located(file, pattern)) {
+      for (const { m, at } of wholeInCode(file, pattern)) {
         const value = Number(m[1]);
         if (!Number.isFinite(value) || value <= 0 || value > MAX_SCALE_VALUE) continue;
         const list = uses.get(value);
         if (list) list.push(at);
         else uses.set(value, [at]);
       }
+    for (const [value, at] of uses) out.push({ framework: f.framework, kind, value, uses: at });
+  }
+  return out.sort((a, b) => byCode(a.kind, b.kind) || a.value - b.value);
+}
+
+/** The rare values beside common ones, from the sizes written in place. */
+function scaleDrift(written: WrittenSize[]): ScaleDrift[] {
+  const out: ScaleDrift[] = [];
+  for (const kind of new Set(written.map((size) => size.kind))) {
+    const sizes = written.filter((size) => size.kind === kind);
+    const uses = new Map(sizes.map((size) => [size.value, size.uses]));
+    const framework = sizes[0]?.framework;
+    if (framework === undefined) continue;
     const scale = [...uses].filter(([, at]) => at.length >= SCALE_RULES.onScaleUses).map(([value]) => value);
     for (const [value, at] of uses) {
       if (at.length > SCALE_RULES.rareUses || value % SCALE_RULES.grid === 0) continue;
       const nearest = nearestOf(value, scale);
       if (nearest === undefined || Math.abs(nearest - value) > SCALE_RULES.maxDistance) continue;
       out.push({
-        framework: f.framework,
+        framework,
         kind,
         value,
         nearest,
@@ -186,11 +224,20 @@ function typeDrift(f: FrameworkScan): TypeDrift[] {
 
 /** Where the code drifts from its own design system. The same code always gives the same report. */
 export function findDrift(scan: ScanResult, sources: AppSources, components: ComponentInfo[]): DriftReport {
-  const report: DriftReport = { colors: [], scale: [], typeStyles: [], duplicates: duplicates(components) };
+  const report: DriftReport = {
+    colors: [],
+    scale: [],
+    written: [],
+    typeStyles: [],
+    duplicates: duplicates(components),
+  };
   for (const f of scan.frameworks) {
     const files = uiFiles(f, sources.get(f.framework));
-    report.colors.push(...colorDrift(f, files));
-    report.scale.push(...scaleDrift(f, files));
+    const written = writtenSizes(f, files);
+    // Appended one by one: a large app has more values than a call can take as arguments.
+    for (const color of colorDrift(f, files)) report.colors.push(color);
+    for (const drift of scaleDrift(written)) report.scale.push(drift);
+    for (const size of written) report.written.push(size);
     report.typeStyles.push(...typeDrift(f));
   }
   return report;

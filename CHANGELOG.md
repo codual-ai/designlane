@@ -9,6 +9,10 @@ and versions follow [Semantic Versioning](https://semver.org/).
 
 - `readDesignReport(scan)` gives a tool an app's components and drift as data: what `catalog.html` and `drift.md`
   show. The library also exports their types.
+- The drift in `readDesignReport` lists every spacing and corner value the UI code writes in place, with where, as
+  `written`, so a tool can show the scale the code uses and check it.
+- SwiftUI padding on a set of edges, `.padding([.leading, .trailing], 8)`, and padding calls spread over several
+  lines count as spacing. A call with a comment inside it is skipped rather than misread.
 
 ## 0.7.0 - 2026-11-29
 

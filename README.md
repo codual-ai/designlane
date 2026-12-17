@@ -220,7 +220,8 @@ import { readDesignReport, scanRepo } from "designlane";
 const { components, drift } = await readDesignReport(await scanRepo("path/to/app"));
 // components: [{ name: "Badge", kind: "component", category: "card", uses: 4, file, line, … }, …]
 // drift: { colors: [{ value: "#3366e6", token: { key: "brand", … }, uses: [{ file, line }] }],
-//          scale, typeStyles, duplicates }
+//          scale, typeStyles, duplicates,
+//          written: [{ kind: "spacing", value: 16, uses: [{ file, line }, …] }, …] }
 ```
 
 It reads the app's code files again from disk.
