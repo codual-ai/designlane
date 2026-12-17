@@ -211,6 +211,20 @@ reads wrong, and send it yourself.
 
 ## Use it as a library
 
+`designlane` itself gives an app's components, and the colours and sizes its code writes as values instead of using
+its design system, as data, for a tool that shows them its own way: what `catalog.html` and `drift.md` show.
+
+```ts
+import { readDesignReport, scanRepo } from "designlane";
+
+const { components, drift } = await readDesignReport(await scanRepo("path/to/app"));
+// components: [{ name: "Badge", kind: "component", category: "card", uses: 4, file, line, … }, …]
+// drift: { colors: [{ value: "#3366e6", token: { key: "brand", … }, uses: [{ file, line }] }],
+//          scale, typeStyles, duplicates }
+```
+
+It reads the app's code files again from disk.
+
 `designlane/read` answers questions about an app's code from your own tool, offline and with the same answer every
 time: no AI, no network, and none of the command line or the Figma sync is loaded.
 

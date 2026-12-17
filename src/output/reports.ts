@@ -2,9 +2,8 @@
 
 import { writeFile } from "node:fs/promises";
 import path from "node:path";
-import { type ComponentInfo, inventory } from "../catalog/components.js";
-import { readSources } from "../catalog/sources.js";
-import { findDrift } from "../drift/drift.js";
+import type { ComponentInfo } from "../catalog/components.js";
+import { readDesignReport } from "../catalog/design-report.js";
 import { loadPreviews } from "../previews/previews.js";
 import type { ScanResult } from "../scan/types.js";
 import { toCatalogHtml } from "./catalog-html.js";
@@ -25,10 +24,9 @@ export async function writeCatalog(
 }
 
 export async function writeReports(scan: ScanResult, outDir: string) {
-  const sources = await readSources(scan);
-  const components = inventory(scan, sources);
+  const { components, drift: report } = await readDesignReport(scan);
   const catalog = await writeCatalog(scan, components, outDir);
   const drift = path.join(outDir, DRIFT_FILE);
-  await writeFile(drift, toDriftMd(scan, findDrift(scan, sources, components)));
+  await writeFile(drift, toDriftMd(scan, report));
   return { catalog, drift };
 }

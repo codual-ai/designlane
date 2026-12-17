@@ -3,6 +3,13 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
+## Unreleased
+
+### Added
+
+- `readDesignReport(scan)` gives a tool an app's components and drift as data: what `catalog.html` and `drift.md`
+  show. The library also exports their types.
+
 ## 0.7.0 - 2026-11-29
 
 ### Added
