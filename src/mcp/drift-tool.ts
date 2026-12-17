@@ -25,6 +25,7 @@ function within(report: DriftReport, only: ReadonlySet<string> | undefined): Dri
   return {
     colors: keep(report.colors),
     scale: keep(report.scale),
+    written: keep(report.written),
     typeStyles: report.typeStyles,
     duplicates: report.duplicates.filter((d) => only.has(d.first.file) || only.has(d.second.file)),
   };

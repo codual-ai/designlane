@@ -130,6 +130,48 @@ describe("spacing and corners off the scale the code uses", () => {
     expect(report.scale.find((s) => s.kind === "spacing" && s.value === 10)?.nearest).toBe(9);
   });
 
+  it("lists every spacing and corner value written in place, smallest first, with where", async () => {
+    const { report } = await driftOf({ "App/Home.swift": paddings([16, 10, 16]) });
+    expect(report.written.filter((size) => size.kind === "spacing")).toEqual([
+      {
+        framework: "swiftui",
+        kind: "spacing",
+        value: 10,
+        uses: [expect.objectContaining({ file: "App/Home.swift" })],
+      },
+      {
+        framework: "swiftui",
+        kind: "spacing",
+        value: 16,
+        uses: [
+          expect.objectContaining({ file: "App/Home.swift" }),
+          expect.objectContaining({ file: "App/Home.swift" }),
+        ],
+      },
+    ]);
+  });
+
+  it("reads padding on a set of edges: on one line or several, deeply indented; never inside a comment", async () => {
+    const { report } = await driftOf({
+      "App/Home.swift": swift(
+        "struct Home: View { var body: some View { NavigationStack { VStack {",
+        "  Text(t).padding([.leading, .trailing], 8)",
+        "  Text(t).padding(",
+        "    [.top, .bottom],",
+        "    12",
+        "  )",
+        "  Text(t).padding([/* .padding([.top], 13) */ .leading], 16)",
+        "  // .padding([.top,",
+        "  Text(t).padding(24).padding([.leading], 4)",
+        "  Text(t).padding([widths[0], 13].max()! / 2)",
+        `  Text(t).padding(\n${" ".repeat(32)}[.top, .bottom],\n${" ".repeat(32)}20\n  )`,
+        "}.navigationTitle(t) } } }",
+      ),
+    });
+    // The call with a comment inside is skipped, never read as the commented-out 13.
+    expect(report.written.map((size) => size.value)).toEqual([4, 8, 12, 20, 24]);
+  });
+
   it("leaves a rare value on the 4-point grid alone", async () => {
     const { report } = await driftOf({ "App/Home.swift": paddings([14, 14, 14, 16]) });
     expect(report.scale.filter((s) => s.kind === "spacing")).toEqual([]);

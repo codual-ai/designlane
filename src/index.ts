@@ -7,6 +7,7 @@ export type {
   ScaleDrift,
   TokenName,
   TypeDrift,
+  WrittenSize,
 } from "./drift/drift.js";
 export type { DuplicatePair } from "./drift/duplicates.js";
 export type { EditProperty } from "./edit/edit-tokens.js";

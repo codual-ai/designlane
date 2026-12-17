@@ -56,13 +56,22 @@ export const COLOR_LITERALS: Record<FrameworkId, ColorLiteral[]> = {
   ],
 };
 
+/** Space a SwiftUI call may span: a few lines, deeply indented, but bounded so a long file stays fast to read. */
+const GAP = String.raw`\s{0,120}`;
+/** The edges SwiftUI padding applies to: `.horizontal`, or a set of them, `[.leading, .trailing]`. */
+const EDGES = String.raw`(?:\.\w+|\[${GAP}\.\w+(?:${GAP},${GAP}\.\w+){0,5}${GAP},?${GAP}\])`;
+/** `.padding(16)`, `.padding(.top, 8)`, `.padding([.leading, .trailing], 8)` and `spacing: 12`. */
+const SWIFTUI_SPACING = new RegExp(
+  String.raw`(?:\.padding\(${GAP}(?:${EDGES}${GAP},${GAP})?|\bspacing:\s{0,20})(\d+(?:\.\d+)?)(?=\s{0,20}[),}\]\n;])`,
+  "g",
+);
+
 /** Each value ends where the expression does (`)`, `,`, `}`), so `13 * 2` isn't read as 13. */
 export const SCALE_LITERALS: Record<FrameworkId, { kind: ScaleKind; pattern: RegExp }[]> = {
   swiftui: [
     {
       kind: "spacing",
-      pattern:
-        /(?:\.padding\((?:\.\w+\s{0,20},\s{0,20})?|\bspacing:\s{0,20})(\d+(?:\.\d+)?)(?=\s{0,20}[),}\]\n;])/g,
+      pattern: SWIFTUI_SPACING,
     },
     {
       kind: "radius",
