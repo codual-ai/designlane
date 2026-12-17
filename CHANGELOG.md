@@ -3,7 +3,7 @@
 All notable changes are listed here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and versions follow [Semantic Versioning](https://semver.org/).
 
-## Unreleased
+## 0.8.0 - 2026-12-17
 
 ### Added
 
@@ -13,6 +13,12 @@ and versions follow [Semantic Versioning](https://semver.org/).
   `written`, so a tool can show the scale the code uses and check it.
 - SwiftUI padding on a set of edges, `.padding([.leading, .trailing], 8)`, and padding calls spread over several
   lines count as spacing. A call with a comment inside it is skipped rather than misread.
+
+### Fixed
+
+- Checking an agent's map confirms more values the code writes: a reference through an object whose keys are
+  numbers (#68), a spacing written as a multiple of a base (#61), and a Tailwind font size named as a class,
+  `text-base` (#62).
 
 ## 0.7.0 - 2026-11-29
 
