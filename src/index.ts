@@ -1,3 +1,14 @@
+export type { ComponentInfo } from "./catalog/components.js";
+export { type DesignReport, readDesignReport } from "./catalog/design-report.js";
+export type {
+  ColorDrift,
+  DriftReport,
+  Location as DriftLocation,
+  ScaleDrift,
+  TokenName,
+  TypeDrift,
+} from "./drift/drift.js";
+export type { DuplicatePair } from "./drift/duplicates.js";
 export type { EditProperty } from "./edit/edit-tokens.js";
 export {
   applyEdit,
@@ -13,6 +24,7 @@ export { toDesignTokens } from "./output/tokens-json.js";
 export type { DesignTokensFile } from "./output/tokens-schema.js";
 export { writeOutputs } from "./output/write.js";
 export { scanRepo } from "./scan/index.js";
+export type { ScaleKind } from "./scan/scales.js";
 export type * from "./scan/types.js";
 export {
   type CodeToken,

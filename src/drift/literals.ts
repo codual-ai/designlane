@@ -1,9 +1,10 @@
 /** Colours, spacing and corner radii written as plain values in UI code, each framework's common forms. */
 
+import type { ScaleKind } from "../scan/scales.js";
 import { normalizeHex, rgbToHex } from "../scan/tokens.js";
 import type { FrameworkId } from "../scan/types.js";
 
-export type ScaleKind = "spacing" | "radius";
+export type { ScaleKind };
 
 interface ColorLiteral {
   pattern: RegExp;
